@@ -115,8 +115,10 @@ fn follow_speed_k(mode: u32) -> f32 {
     }
 }
 
-/// Smoothly pans camera top-left `(cam_x, cam_y)` only when the cursor leaves `[cam_x..cam_x+rw, cam_y..cam_y+rh]`.
-/// Inside the capture region the camera stays completely still (dead-zone = exact frame).
+/// Smoothly re-centers the capture viewport on the cursor once it leaves `[cam_x..cam_x+rw, cam_y..cam_y+rh]`.
+/// Inside the frame while idle (`*recentering == false`), the camera stays completely still.
+/// Once the cursor exits the frame, `*recentering` latches `true` and the camera glides until
+/// the cursor sits at the center of the frame (or hits screen bounds), then locks still again.
 fn pan_step(
     cam: (f32, f32),
     size: (i32, i32),
@@ -124,6 +126,7 @@ fn pan_step(
     cam_bounds: (i32, i32, i32, i32),
     speed_k: f32,
     dt: f32,
+    recentering: &mut bool,
 ) -> (f32, f32) {
     let (cx, cy) = cam;
     let (rw, rh) = (size.0 as f32, size.1 as f32);
@@ -134,27 +137,25 @@ fn pan_step(
         cam_bounds.2.max(cam_bounds.0) as f32,
         cam_bounds.3.max(cam_bounds.1) as f32,
     );
-    let pad_x = 12.0_f32.min(rw / 6.0);
-    let pad_y = 12.0_f32.min(rh / 6.0);
 
-    let mut tx = cx;
-    if mx < cx {
-        tx = mx - pad_x;
-    } else if mx > cx + rw {
-        tx = mx - rw + pad_x;
+    let outside = mx < cx || mx > cx + rw || my < cy || my > cy + rh;
+    if outside {
+        *recentering = true;
     }
-    let mut ty = cy;
-    if my < cy {
-        ty = my - pad_y;
-    } else if my > cy + rh {
-        ty = my - rh + pad_y;
+    if !*recentering {
+        return (cx.clamp(min_x, max_x), cy.clamp(min_y, max_y));
     }
-    tx = tx.clamp(min_x, max_x);
-    ty = ty.clamp(min_y, max_y);
+
+    let tx = (mx - rw * 0.5).clamp(min_x, max_x);
+    let ty = (my - rh * 0.5).clamp(min_y, max_y);
 
     let alpha = 1.0 - (-speed_k * dt.clamp(0.0, 0.25)).exp();
-    let nx = if (tx - cx).abs() < 0.5 { tx } else { cx + (tx - cx) * alpha };
-    let ny = if (ty - cy).abs() < 0.5 { ty } else { cy + (ty - cy) * alpha };
+    let nx = if (tx - cx).abs() < 0.75 { tx } else { cx + (tx - cx) * alpha };
+    let ny = if (ty - cy).abs() < 0.75 { ty } else { cy + (ty - cy) * alpha };
+
+    if (tx - nx).abs() < 1.0 && (ty - ny).abs() < 1.0 {
+        *recentering = false;
+    }
     (nx.clamp(min_x, max_x), ny.clamp(min_y, max_y))
 }
 
@@ -354,6 +355,7 @@ unsafe fn capture_mp4(
     let mut cam = (rx as f32, ry as f32);
     let mut cur_x = rx;
     let mut cur_y = ry;
+    let mut recentering = false;
 
     if !bmp.is_null() && !bits.is_null() {
         while !STOP_REQ.load(Relaxed) {
@@ -377,13 +379,15 @@ unsafe fn capture_mp4(
                         && pt.y <= PILL_B.load(Relaxed) + 4;
                     if !over_pill {
                         let speed_k = follow_speed_k(super::opt(super::Opt::RecFollowSpeed));
-                        cam = pan_step(cam, (rw, rh), (pt.x, pt.y), cam_bounds, speed_k, dt);
+                        cam = pan_step(cam, (rw, rh), (pt.x, pt.y), cam_bounds, speed_k, dt, &mut recentering);
                         cur_x = (cam.0.round() as i32).clamp(cam_bounds.0, cam_bounds.2);
                         cur_y = (cam.1.round() as i32).clamp(cam_bounds.1, cam_bounds.3);
                         CUR_X.store(cur_x, Relaxed);
                         CUR_Y.store(cur_y, Relaxed);
                     }
                 }
+            } else {
+                recentering = false;
             }
 
             BitBlt(mem, 0, 0, rw, rh, scr, cur_x, cur_y, SRCCOPY | 0x4000_0000); // CAPTUREBLT: includes Acrylic & overlays
@@ -465,6 +469,8 @@ unsafe fn run_overlay(rx: i32, ry: i32, rw: i32, rh: i32, vbounds: (i32, i32, i3
         null(),
     );
     if !bhw.is_null() {
+        // Keep the red frame visible on screen while hiding it completely from BitBlt/DWM capture
+        let _ = SetWindowDisplayAffinity(bhw, WDA_EXCLUDEFROMCAPTURE);
         SetLayeredWindowAttributes(bhw, KEY_COLOR, 255, LWA_COLORKEY);
         InvalidateRect(bhw, null(), 0);
     }
@@ -511,9 +517,10 @@ unsafe fn run_overlay(rx: i32, ry: i32, rw: i32, rh: i32, vbounds: (i32, i32, i3
         null(),
     );
     if !phw.is_null() {
+        let _ = SetWindowDisplayAffinity(phw, WDA_EXCLUDEFROMCAPTURE);
         let corner: i32 = 2; // DWMWCP_ROUND
         let _ = windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(phw, 33, &corner as *const i32 as _, 4);
-        SetTimer(phw, 1, 33, None);
+        SetTimer(phw, 1, 16, None);
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -735,25 +742,43 @@ mod tests {
     #[test]
     fn pan_step_stays_still_inside_region() {
         let bounds = (0, 0, 1520, 780);
-        assert_eq!(pan_step((200.0, 150.0), (400, 300), (350, 280), bounds, 6.5, 1.0 / 30.0), (200.0, 150.0));
-        assert_eq!(pan_step((200.0, 150.0), (400, 300), (200, 150), bounds, 6.5, 1.0 / 30.0), (200.0, 150.0));
-        assert_eq!(pan_step((200.0, 150.0), (400, 300), (600, 450), bounds, 6.5, 1.0 / 30.0), (200.0, 150.0));
+        let mut recentering = false;
+        assert_eq!(pan_step((200.0, 150.0), (400, 300), (350, 280), bounds, 6.5, 1.0 / 30.0, &mut recentering), (200.0, 150.0));
+        assert!(!recentering);
+        assert_eq!(pan_step((200.0, 150.0), (400, 300), (200, 150), bounds, 6.5, 1.0 / 30.0, &mut recentering), (200.0, 150.0));
+        assert_eq!(pan_step((200.0, 150.0), (400, 300), (600, 450), bounds, 6.5, 1.0 / 30.0, &mut recentering), (200.0, 150.0));
+        assert!(!recentering);
     }
 
     #[test]
-    fn pan_step_glides_smoothly_and_clamps() {
+    fn pan_step_recenters_on_cursor_and_clamps() {
         let bounds = (0, 0, 1520, 780);
-        // Cursor moves far right of [200..600] -> camera glides right, not teleporting in 1 frame
-        let (nx, ny) = pan_step((200.0, 150.0), (400, 300), (900, 250), bounds, 6.5, 1.0 / 30.0);
-        assert!(nx > 200.0 && nx < 512.0, "expected smooth glide, got {nx}");
-        assert_eq!(ny, 150.0);
+        let mut recentering = false;
+        // Cursor steps just outside [200..600, 150..450] to (640, 250) -> latches recentering toward center (440, 100)
+        let mut cam = pan_step((200.0, 150.0), (400, 300), (640, 250), bounds, 6.5, 1.0 / 30.0, &mut recentering);
+        assert!(recentering);
+        assert!(cam.0 > 200.0 && cam.0 < 440.0, "expected smooth glide toward center, got {}", cam.0);
+        assert!(cam.1 < 150.0 && cam.1 > 100.0, "expected smooth glide toward center y, got {}", cam.1);
+
+        // Even once the cursor is back inside the moving box, camera keeps gliding until cursor sits in the center
+        for _ in 0..90 {
+            cam = pan_step(cam, (400, 300), (640, 250), bounds, 6.5, 1.0 / 30.0, &mut recentering);
+        }
+        assert!(!recentering, "should lock still once centered");
+        assert!((cam.0 - 440.0).abs() < 1.0 && (cam.1 - 100.0).abs() < 1.0, "expected centered at (440, 100), got {cam:?}");
+
+        // Moving cursor around inside the centered frame keeps camera locked still
+        let settled = cam;
+        assert_eq!(pan_step(cam, (400, 300), (500, 200), bounds, 6.5, 1.0 / 30.0, &mut recentering), settled);
+        assert!(!recentering);
 
         // Cursor beyond screen edge -> clamped to bounds
-        let mut cam = (1400.0, 700.0);
+        let mut edge_cam = (1400.0, 700.0);
         for _ in 0..60 {
-            cam = pan_step(cam, (400, 300), (2500, 1500), bounds, 18.0, 1.0 / 30.0);
+            edge_cam = pan_step(edge_cam, (400, 300), (2500, 1500), bounds, 18.0, 1.0 / 30.0, &mut recentering);
         }
-        assert_eq!(cam, (1520.0, 780.0));
+        assert_eq!(edge_cam, (1520.0, 780.0));
+        assert!(!recentering);
     }
 
     #[test]
