@@ -12,7 +12,15 @@
 //! an app opened from the bar that asked for admin rights got a copy without them, quietly (WinRust Disk relaunched
 //! itself that way forever). Other callers keep `runas /trustlevel`; ShellExecuteW is the last resort.
 
-use std::{path::Path, process::Command};
+use std::{
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
+
+/// Cached PID of the session's unelevated shell host (`sihost.exe` / `explorer.exe`) to avoid a full
+/// process-table snapshot on every single app launch from the taskbar.
+static DONOR_PID: AtomicU32 = AtomicU32::new(0);
 
 /// CreateProcessW flag: no console window for the helper.
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -53,20 +61,49 @@ fn is_uri(t: &str) -> bool {
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
 pub fn program(target: &str) -> bool {
+    program_with_args(target, "", None)
+}
+
+/// Starts a program with optional raw Windows command-line arguments and working directory using the
+/// desktop user's normal (unelevated) token. Used by `topbar` to launch `.lnk` targets directly via
+/// `CreateProcessWithTokenW` instead of spawning an intermediate `explorer.exe` process.
+pub fn program_with_args(target: &str, raw_args: &str, work_dir: Option<&str>) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
     }
-    if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
-            return true;
-        }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
-            return true;
+    let ext = ext_of(target);
+    let args = raw_args.trim();
+    if matches!(ext.as_str(), "exe" | "com" | "scr") {
+        let cmdline = if args.is_empty() {
+            format!("\"{target}\"")
+        } else {
+            format!("\"{target}\" {args}")
+        };
+        if elevated() {
+            if as_session_user_in(&cmdline, work_dir) {
+                return true;
+            }
+            if args.is_empty()
+                && Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok()
+            {
+                return true;
+            }
+        } else {
+            let mut cmd = Command::new(target);
+            if !args.is_empty() {
+                cmd.raw_arg(args);
+            }
+            if let Some(wd) = work_dir.filter(|d| !d.is_empty() && Path::new(d).is_dir()) {
+                cmd.current_dir(wd);
+            }
+            if cmd.spawn().is_ok() {
+                return true;
+            }
         }
     }
-    shell_execute(target)
+    if args.is_empty() { shell_execute(target) } else { false }
 }
 
 /// Starts an executable with arguments using the desktop user's normal token.
@@ -108,10 +145,14 @@ fn elevated() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
+fn as_session_user(cmdline: &str) -> bool {
+    as_session_user_in(cmdline, None)
+}
+
 /// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
 /// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+fn as_session_user_in(cmdline: &str, work_dir: Option<&str>) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
@@ -123,6 +164,52 @@ fn as_session_user(cmdline: &str) -> bool {
     };
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let dir = work_dir
+        .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+        .map(wide)
+        .unwrap_or_else(|| std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]));
+
+    let try_pid = |pid: u32| -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return false;
+            }
+            let (mut tok, mut prim): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let got = OpenProcessToken(p, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mut tok) != 0;
+            CloseHandle(p);
+            if !got {
+                return false;
+            }
+            let dup = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
+            CloseHandle(tok);
+            if !dup {
+                return false;
+            }
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let mut cmd = wide(cmdline);
+            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
+            CloseHandle(prim);
+            if ok {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                return true;
+            }
+            false
+        }
+    };
+
+    // Fast path: reuse cached session donor PID (sihost.exe lives for the whole session).
+    let cached = DONOR_PID.load(Relaxed);
+    if cached != 0 && try_pid(cached) {
+        return true;
+    }
+
     unsafe {
         let mut mine = 0u32;
         ProcessIdToSessionId(std::process::id(), &mut mine);
@@ -153,35 +240,13 @@ fn as_session_user(cmdline: &str) -> bool {
         }
         CloseHandle(snap);
         donors.sort();
-        let dir = std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]);
         for (_, pid) in donors {
-            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if p.is_null() {
-                continue;
-            }
-            let (mut tok, mut prim): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let got = OpenProcessToken(p, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mut tok) != 0;
-            CloseHandle(p);
-            if !got {
-                continue;
-            }
-            let dup = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
-            CloseHandle(tok);
-            if !dup {
-                continue;
-            }
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = size_of::<STARTUPINFOW>() as u32;
-            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-            let mut cmd = wide(cmdline);
-            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
-            CloseHandle(prim);
-            if ok {
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
+            if try_pid(pid) {
+                DONOR_PID.store(pid, Relaxed);
                 return true;
             }
         }
+        DONOR_PID.store(0, Relaxed);
         false
     }
 }

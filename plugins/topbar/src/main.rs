@@ -652,8 +652,6 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 #[cfg(test)]
 mod tray_flyout_tests {
-    use super::*;
-
     #[test]
     fn overflow_stays_open_for_icon_clicks_and_the_apps_menu() {
         use super::*;
@@ -3111,8 +3109,8 @@ unsafe fn hide_windows_toast_window(w: HWND) -> bool {
         GetWindowRect(w, &mut r);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-        // Only hide compact bottom-right toast popups (Action Center / Quick Settings are taller than 400 px)
-        if explicit_title || (ww > 0 && ww <= sc(520) && wh > 0 && wh <= sc(380) && r.right >= sw - sc(80) && r.bottom >= sh - sc(460)) {
+        // Only hide compact bottom-right toast popups (Action Center / Quick Settings are taller than ~520 px)
+        if explicit_title || (ww > 0 && ww <= sc(540) && wh > 0 && wh <= sc(480) && r.right >= sw - sc(120) && r.bottom >= sh - sc(560)) {
             ShowWindow(w, SW_HIDE);
             return true;
         }
@@ -3135,7 +3133,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
         return; // only whole windows (not carets, cursors, parts of controls)
     }
     // Windows 11 XAML toast banners appear via EVENT_OBJECT_SHOW (0x8002) or EVENT_OBJECT_UNCLOAKED (0x8018)
-    if matches!(ev, 0x8002 | 0x8018) && opt(Opt::Island) != 0 && opt(Opt::IslandHideToasts) != 0 && opt(Opt::NoToasts) == 0 {
+    if matches!(ev, 0x8002 | 0x8018) && opt(Opt::Island) != 0 && opt(Opt::IslandHideToasts) != 0 {
         if hide_windows_toast_window(w) {
             return;
         }
@@ -3875,9 +3873,92 @@ unsafe fn close_window(w: HWND) {
     }
 }
 
-/// App id of the Store app a .lnk of a pin points into (its package folder), None for anything else.
-unsafe fn msix_app_id(lnk: &str) -> Option<String> {
-    let (family, _) = msix_family(&lnk_target(&wide(lnk)))?;
+struct LnkDetails {
+    target: String,
+    args: String,
+    work_dir: String,
+    aumid: String,
+    runas: bool,
+}
+
+/// Reads target path, arguments, working directory, RunAs flag, and (when needed) AUMID from a `.lnk` in a single COM load.
+unsafe fn read_lnk_details(lnk: &[u16]) -> Option<LnkDetails> {
+    use windows::Win32::UI::Shell::IShellLinkDataList;
+    let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
+    let mut b = [0u16; 520];
+    let target = if sl.GetPath(&mut b, null_mut(), 0).is_ok() {
+        expand_env(&wstr_of(&b))
+    } else {
+        String::new()
+    };
+    b.fill(0);
+    let args = if sl.GetArguments(&mut b).is_ok() {
+        expand_env(&wstr_of(&b))
+    } else {
+        String::new()
+    };
+    b.fill(0);
+    let work_dir = if sl.GetWorkingDirectory(&mut b).is_ok() {
+        expand_env(&wstr_of(&b))
+    } else {
+        String::new()
+    };
+    // SLDF_RUNAS_USER (0x2000): keep shortcuts configured "Run as administrator" on the ShellExecute/explorer path.
+    let runas = sl.cast::<IShellLinkDataList>().ok().and_then(|d| d.GetFlags().ok()).is_some_and(|f| f & 0x2000 != 0);
+    let aumid = if target.is_empty() { lnk_aumid(lnk) } else { String::new() };
+    Some(LnkDetails { target, args, work_dir, aumid, runas })
+}
+
+/// Extracts the executable path from a Windows shell command line like `"C:\Users\1\Downloads\arke.exe" "%1"`.
+fn parse_shell_command_exe(cmd: &str) -> Option<String> {
+    let s = cmd.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = s.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        s.split_whitespace().next()?
+    };
+    let expanded = expand_env(exe.trim());
+    (!expanded.is_empty()).then_some(expanded)
+}
+
+/// Reads the user's custom third-party file manager (e.g. Arke, Files, OneCommander) registered under
+/// `HKCU\Software\Classes\Folder\shell\open\command`, returning its `.exe` path if present and not Explorer.
+unsafe fn custom_folder_handler() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let sub = wide(r"Software\Classes\Folder\shell\open\command");
+    let mut buf = [0u16; 520];
+    let mut bytes = (buf.len() * 2) as u32;
+    let ok = RegGetValueW(
+        HKEY_CURRENT_USER,
+        sub.as_ptr(),
+        null(),
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+        null_mut(),
+        buf.as_mut_ptr() as *mut _,
+        &mut bytes,
+    );
+    if ok != 0 {
+        return None;
+    }
+    let cmd = wstr_of(&buf);
+    let exe = parse_shell_command_exe(&cmd)?;
+    if !i18n::files::windows_explorer(&exe)
+        && exe.to_ascii_lowercase().ends_with(".exe")
+        && std::path::Path::new(&exe).is_file()
+    {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+/// App id of the Store app a target exe points into (its package folder), None for anything else.
+unsafe fn msix_app_id_for_target(target: &str) -> Option<String> {
+    let (family, _) = msix_family(&target.to_lowercase())?;
     let prefix = format!("{family}!").to_lowercase();
     fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix))
 }
@@ -3901,33 +3982,71 @@ unsafe fn open(path: &[u16]) {
     if winrust_common::open_this_pc(&p) {
         return;
     }
-    if p.to_lowercase().ends_with(".lnk") {
-        bump(&p);
-    }
-    if p.to_lowercase().starts_with("ms-settings:") {
+    let p_low = p.to_lowercase();
+    if p_low.starts_with("ms-settings:") {
         return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
     }
     if let Some(exe) = file_manager::replacement() && let Some(target) = file_manager::target(&p, &exe) {
         target.launch(&exe, false);
         return;
     }
-    // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
-    // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
-    let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
-    if aumid.is_some_and(|id| activate_app(&id)) {
-        return;
+    if p_low.ends_with(".lnk") {
+        bump(&p);
+        if let Some(d) = read_lnk_details(path) {
+            // File Explorer pin with a custom third-party folder handler (e.g. Arke): launch directly without explorer.exe relay.
+            let is_explorer_pin = i18n::files::windows_explorer(&d.target)
+                || (d.target.is_empty() && d.aumid.eq_ignore_ascii_case("microsoft.windows.explorer"));
+            if is_explorer_pin && d.args.trim().is_empty() {
+                if let Some(handler) = custom_folder_handler() {
+                    if winrust_common::launch::program_with_args(&handler, "", None) {
+                        return;
+                    }
+                }
+            }
+            // Store (MSIX) apps: activate via ApplicationActivationManager.
+            if !d.target.is_empty() && msix_app_id_for_target(&d.target).is_some_and(|id| activate_app(&id)) {
+                return;
+            }
+            // Direct .lnk -> .exe launch via CreateProcessWithTokenW (~10 ms instead of spawning explorer.exe).
+            if !d.runas
+                && !d.target.is_empty()
+                && !i18n::files::windows_explorer(&d.target)
+                && d.target.to_ascii_lowercase().ends_with(".exe")
+                && std::path::Path::new(&d.target).is_file()
+            {
+                let wd = (!d.work_dir.is_empty()).then_some(d.work_dir.as_str());
+                if winrust_common::launch::program_with_args(&d.target, &d.args, wd) {
+                    return;
+                }
+            }
+            // Shortcut to a directory when a custom folder handler (e.g. Arke) is registered.
+            if !d.target.is_empty() && std::path::Path::new(&d.target).is_dir() {
+                if let Some(handler) = custom_folder_handler() {
+                    if winrust_common::launch::program_with_args(&handler, &format!("\"{}\"", d.target), None) {
+                        return;
+                    }
+                }
+            }
+        }
+    } else {
+        if p_low.starts_with(r"shell:appsfolder\") && activate_app(&p[r"shell:appsfolder\".len()..]) {
+            return;
+        }
+        // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: launch directly.
+        if winrust_common::launch::is_program(&p) {
+            winrust_common::launch::program(&p);
+            return;
+        }
+        // Directory path with a custom folder handler (e.g. Arke): open directly without spawning explorer.exe.
+        if std::path::Path::new(&p).is_dir() {
+            if let Some(handler) = custom_folder_handler() {
+                if winrust_common::launch::program_with_args(&handler, &format!("\"{p}\""), None) {
+                    return;
+                }
+            }
+        }
     }
-    // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
-    // opens a folder window, so the Win+X "Terminal" item showed the file manager and a task manager never started.
-    if winrust_common::launch::is_program(&p) {
-        winrust_common::launch::program(&p);
-        return;
-    }
-    // Everything else through explorer.exe: it hands paths, shortcuts, shell addresses and URIs to the shell with the
-    // desktop user's normal token. ShellExecuteW from here would inherit this bar's admin rights, and an elevated app
-    // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
-    // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
-    // host and does not become a shell or raise a taskbar.
+    // Everything else (RunAs shortcuts, documents, URIs, shell namespaces) through explorer.exe -> ShellExecuteW fallback.
     if Command::new("explorer.exe").arg(&p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
@@ -5604,6 +5723,19 @@ mod env_tests {
         assert_eq!(super::expand_env(r"%windir%\explorer.exe"), format!(r"{windir}\explorer.exe"));
         assert_eq!(super::expand_env(r"%no_such_var_x%\a.exe"), r"%no_such_var_x%\a.exe");
         assert_eq!(super::expand_env("100% sure"), "100% sure");
+    }
+
+    #[test]
+    fn parse_shell_command_exe_handles_quoted_and_unquoted() {
+        assert_eq!(
+            super::parse_shell_command_exe(r#""C:\Users\1\Downloads\arke.exe" "%1""#),
+            Some(r"C:\Users\1\Downloads\arke.exe".to_string())
+        );
+        assert_eq!(
+            super::parse_shell_command_exe(r"C:\Tools\files.exe %1"),
+            Some(r"C:\Tools\files.exe".to_string())
+        );
+        assert_eq!(super::parse_shell_command_exe("   "), None);
     }
 }
 
