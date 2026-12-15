@@ -154,9 +154,9 @@ pub(crate) unsafe fn relook(moved: bool) {
     InvalidateRect(bar, null(), 0);
 }
 
-/// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
+/// Bar transparency. Below 100 % only the background fades: via opt-in Windows 11 DWM Acrylic or WinRust's layered mode.
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    layer(hwnd, i18n::style::bar_opacity() < 100);
+    layer(hwnd, i18n::style::bar_opacity() < 100, crate::bar_uses_acrylic());
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -201,6 +201,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v.push(choice(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), &opts, st::bar_opacity(), |v| {
                 st::set_bar_opacity(v);
                 relook(false);
+            }));
+            v.push(toggle(t!("Акриловое размытие (Acrylic)", "Acrylic blur (Windows 11)", ja: "アクリルぼかし (Acrylic)", pt: "Desfoque acrílico (Acrylic)", zh: "亚克力模糊 (Acrylic)", es: "Desenfoque acrílico (Acrylic)", de: "Acrylic-Weichzeichnung", fr: "Flou acrylique (Acrylic)", tr: "Akrilik bulanıklık (Acrylic)", tw: "壓克力模糊 (Acrylic)", ko: "아크릴 블러 (Acrylic)"), opt(Opt::Acrylic) != 0, || {
+                flip(Opt::Acrylic);
+                if opt(Opt::Acrylic) != 0 && st::bar_opacity() >= 100 {
+                    st::set_bar_opacity(85);
+                }
+                relook(false);
+                island::update();
             }));
             v.push(toggle(t!("Прозрачный фон превью окон", "Transparent preview background", ja: "プレビューの背景を透過", pt: "Fundo transparente nas prévias", zh: "透明预览背景"), opt(Opt::PreviewGlass) != 0, || flip(Opt::PreviewGlass)));
             v

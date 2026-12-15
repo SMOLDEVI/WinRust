@@ -57,6 +57,7 @@ members = [
     "plugins/purge",
     "plugins/rust-settings",
     "plugins/wintools",
+    "plugins/rust-rec",
     "tools/winrust-sign",
 ]
 # Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is

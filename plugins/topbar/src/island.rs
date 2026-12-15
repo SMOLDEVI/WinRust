@@ -282,13 +282,14 @@ pub(crate) unsafe fn on_foreground_change(fg: HWND) {
     }
 }
 
-/// Configures either near-invisible ghost mode (when folded to Slim) or native Windows 11 DWM Acrylic (when open).
+/// Configures either near-invisible ghost mode (when folded to Slim), opt-in Windows 11 DWM Acrylic, or solid rounded chrome.
 unsafe fn sync_acrylic(hwnd: HWND, is_slim: bool) {
     let p = pal();
     let op = i18n::style::bar_opacity();
+    let acrylic = acrylic_opt();
     // Keep a distinct frosted Acrylic tint on the island (default 72% when bar is solid 100%).
     let eff_op = if op >= 100 { 72 } else { op };
-    let key = key_of((p.bg, p.line, style().light(), eff_op, notch(), is_slim));
+    let key = key_of((p.bg, p.line, style().light(), eff_op, notch(), is_slim, acrylic));
     let changed = ST.with_borrow_mut(|s| {
         if s.acrylic_key == key {
             false
@@ -314,8 +315,8 @@ unsafe fn sync_acrylic(hwnd: HWND, is_slim: bool) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
         }
         SetLayeredWindowAttributes(hwnd, 0, 36, LWA_ALPHA);
-    } else {
-        // Full translucent Windows 11 DWM Acrylic glass + hardware rounded corners + subtle rim.
+    } else if acrylic {
+        // Opt-in translucent Windows 11 DWM Acrylic glass + hardware rounded corners + subtle rim.
         if ex & (WS_EX_LAYERED as isize) != 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         }
@@ -328,6 +329,20 @@ unsafe fn sync_acrylic(hwnd: HWND, is_slim: bool) {
         let border: u32 = p.line;
         let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
         set_acrylic(hwnd, true, p.bg, eff_op);
+    } else {
+        // Standard solid rounded island (default WinRust look when Acrylic option is off).
+        if ex & (WS_EX_LAYERED as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        }
+        set_acrylic(hwnd, false, p.bg, 100);
+        let zero_m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_m);
+        let dark: i32 = i32::from(!style().light());
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
+        let corner: i32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
+        let border: u32 = p.line;
+        let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
     }
 }
 
@@ -723,8 +738,14 @@ unsafe fn paint_into(
 
     // Porter-Duff unmix against flat bg -> clean premultiplied BGRA over hardware DWM Acrylic glass.
     GdiFlush();
-    for p_px in px.iter_mut() {
-        *p_px = unmix_pixel(bg_dib, *p_px);
+    if acrylic_opt() {
+        for p_px in px.iter_mut() {
+            *p_px = unmix_pixel(bg_dib, *p_px);
+        }
+    } else {
+        for p_px in px.iter_mut() {
+            *p_px |= 0xFF00_0000;
+        }
     }
 
     BitBlt(wdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);

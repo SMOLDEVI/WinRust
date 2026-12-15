@@ -240,8 +240,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed }
-pub(crate) const OPTS: [(Opt, &str); 27] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic }
+pub(crate) const OPTS: [(Opt, &str); 28] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -269,6 +269,7 @@ pub(crate) const OPTS: [(Opt, &str); 27] = [
     (Opt::IslandHideToasts, "topbar-island-hide-toasts.txt"), // 1: hide duplicate standard Windows toast popups when Island is on
     (Opt::RecFollow, "topbar-rec-follow.txt"), // 1: smooth-pan the Win+Shift+R recording region when the cursor leaves it
     (Opt::RecFollowSpeed, "topbar-rec-follow-speed.txt"), // 0 smooth, 1 medium, 2 fast
+    (Opt::Acrylic, "topbar-acrylic.txt"), // 1: enable native Windows 11 DWM Acrylic blur on top of the bar & Dynamic Island
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2694,7 +2695,7 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
     // the snipping overlay covers the screen for a moment: the bar sliding away under it flickered (#224)
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
-    if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
+    if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") || exe.ends_with("\\rust-rec.exe") {
         return None;
     }
     if fs {
@@ -3326,11 +3327,21 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
     h.finish() | 1 // never 0, the "empty" key
 }
 
+/// True when the user opted into native Windows 11 DWM Acrylic blur on top of the theme.
+pub(crate) fn acrylic_opt() -> bool {
+    opt(Opt::Acrylic) != 0
+}
+
+/// True when the taskbar itself should composite with DWM Acrylic (opt-in Acrylic + opacity < 100%).
+pub(crate) fn bar_uses_acrylic() -> bool {
+    acrylic_opt() && bar_alpha() < 255
+}
+
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let acrylic = bar_alpha() < 255;
+    let acrylic = bar_uses_acrylic();
     let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), acrylic));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
@@ -3345,10 +3356,29 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     bmp = CreateCompatibleBitmap(wdc, cr.right, h);
     SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
     BG.set((dc, bmp, key));
-    // Clean, uniform flat surface (no Win7 gradient); DWM Acrylic provides the real frosted glass behind it.
-    fill(dc, cr, pal().bg, 0);
-    if !acrylic {
+    if acrylic {
+        // Clean, uniform flat surface (no gradient); DWM Acrylic provides the real frosted glass behind it.
+        fill(dc, cr, pal().bg, 0);
+    } else {
+        // Original WinRust look: subtle top light catch + theme backdrop + hairline.
+        let lit = mix(pal().bg, pal().text, 0.045);
+        if vert() {
+            fill(dc, cr, pal().bg, 0);
+        } else {
+            for y in 0..h {
+                fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
+            }
+        }
         winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+        if !rounded_bar() {
+            if vert() {
+                let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
+                fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
+            } else {
+                let edge = if at_top() { h - 1 } else { 0 };
+                fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+            }
+        }
     }
     dc
 }
@@ -3362,7 +3392,7 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
     let compact = compact_bar();
-    let acrylic = bar_alpha() < 255;
+    let acrylic = bar_uses_acrylic();
     let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ (u64::from(compact) << 16) ^ (u64::from(acrylic) << 17);
     let (fonts, k) = FONTS.get();
     if k == key {
@@ -3434,27 +3464,56 @@ pub(crate) unsafe fn set_acrylic(hwnd: HWND, enable: bool, bg_colorref: u32, opa
     set_wca(hwnd, &mut data);
 }
 
-/// Configures native Windows 11 DWM Acrylic, dark chrome, rounded corners, and subtle border on the bar window.
-unsafe fn layer(hwnd: HWND, acrylic: bool) {
-    // Non-layered window enables GPU-composited DWM Acrylic + hardware rounded corners + fast BitBlt.
+/// Configures either opt-in Windows 11 DWM Acrylic or WinRust's original WS_EX_LAYERED opacity mode.
+unsafe fn layer(hwnd: HWND, per_pixel: bool, acrylic: bool) {
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ex & (WS_EX_LAYERED as isize) != 0 {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-    }
-    let margins = if acrylic {
-        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    if acrylic {
+        // Non-layered window enables GPU-composited DWM Acrylic + hardware rounded corners + fast BitBlt.
+        if ex & (WS_EX_LAYERED as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        }
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let dark: i32 = i32::from(!style().light());
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        let corner: i32 = if rounded_bar() { 2 } else { 1 }; // DWMWCP_ROUND / DWMWCP_DONOTROUND
+        let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+        let border: u32 = if rounded_bar() { pal().line } else { 0xFFFF_FFFE }; // subtle Fluent rim / DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4); // DWMWA_BORDER_COLOR
+        set_acrylic(hwnd, true, pal().bg, i18n::style::bar_opacity());
     } else {
-        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 }
-    };
-    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-    let dark: i32 = i32::from(!style().light());
-    let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
-    let corner: i32 = if rounded_bar() { 2 } else { 1 }; // DWMWCP_ROUND / DWMWCP_DONOTROUND
-    let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
-    let border: u32 = if rounded_bar() { pal().line } else { 0xFFFF_FFFE }; // subtle Fluent rim / DWMWA_COLOR_NONE
-    let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4); // DWMWA_BORDER_COLOR
-    set_acrylic(hwnd, acrylic, pal().bg, i18n::style::bar_opacity());
+        // Clear any DWM Acrylic first, then apply WinRust's original layered-window path.
+        set_acrylic(hwnd, false, pal().bg, 100);
+        let zero_m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_m);
+        let corner: i32 = if rounded_bar() { 2 } else { 1 };
+        let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
+        let no_border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(hwnd, 34, &no_border as *const u32 as _, 4);
+        let has_layered = ex & (WS_EX_LAYERED as isize) != 0;
+        let has_lwa = has_layered && GetLayeredWindowAttributes(hwnd, null_mut(), null_mut(), null_mut()) != 0;
+        if !has_layered || has_lwa == per_pixel {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+        }
+        if !per_pixel {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+    }
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// Original WinRust premultiplied pixel: fades untouched background to `a` while drawn foreground stays solid.
+fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
+    let (rgb, fa, a) = (fg & 0x00FF_FFFF, fg >> 24, a as u32);
+    if fa == 0 {
+        if rgb != bg {
+            return 0xFF00_0000 | rgb;
+        }
+        let ch = |s: u32| (((bg >> s) & 255) * a / 255) << s;
+        return (a << 24) | ch(16) | ch(8) | ch(0);
+    }
+    fg
 }
 
 /// The bar's back buffer. For Acrylic compositing it is a 32-bit DIB whose pixels `present` unmixes into premultiplied alpha.
@@ -3515,14 +3574,28 @@ pub(crate) fn unmix_pixel(bg: u32, fg: u32) -> u32 {
     (a << 24) | ch(16) | ch(8) | ch(0)
 }
 
-/// Puts the back buffer on screen: plain copy when opaque, or Porter-Duff unmixed premultiplied BGRA over DWM Acrylic.
-pub(crate) unsafe fn present(_hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, _alpha: u8) -> bool {
-    if !bits.is_null() {
-        GdiFlush();
-        let px = std::slice::from_raw_parts_mut(bits, bg.len());
-        px.iter_mut().zip(bg).for_each(|(p, &b)| *p = unmix_pixel(b, *p));
+/// Puts the back buffer on screen: plain copy when opaque, Porter-Duff unmixed BGRA over DWM Acrylic,
+/// or original WinRust per-pixel UpdateLayeredWindow when Acrylic is off.
+pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8) -> bool {
+    present_mode(hwnd, wdc, dc, bits, bg, cr, alpha, bar_uses_acrylic())
+}
+
+pub(crate) unsafe fn present_mode(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8, acrylic: bool) -> bool {
+    if bits.is_null() {
+        return BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0;
     }
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0
+    GdiFlush();
+    let px = std::slice::from_raw_parts_mut(bits, bg.len());
+    if acrylic {
+        px.iter_mut().zip(bg).for_each(|(p, &b)| *p = unmix_pixel(b, *p));
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0
+    } else {
+        px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
+        let size = SIZE { cx: cr.right, cy: cr.bottom };
+        let from = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
+    }
 }
 
 /// The background's alpha for the chosen bar opacity.
@@ -3545,7 +3618,7 @@ unsafe fn paint(hwnd: HWND) {
     // so it unmixes cleanly as a subtle translucent glass rim over Acrylic.
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     let bg = background(bits, cr.right, h);
-    if !rounded_bar() {
+    if bar_uses_acrylic() && !rounded_bar() {
         if vert() {
             let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
             fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
@@ -5605,6 +5678,12 @@ mod opacity_tests {
 
     #[test]
     fn only_the_background_fades() {
+        // Original WinRust layered mode
+        let orig_bg = 0x0064_3210;
+        assert_eq!(composite_pixel(orig_bg, orig_bg, 128), 0x8032_1908);
+        assert_eq!(composite_pixel(orig_bg, 0x00FF_FFFF, 128), 0xFFFF_FFFF);
+        assert_eq!(composite_pixel(orig_bg, 0xFF10_2030, 128), 0xFF10_2030);
+        // Opt-in DWM Acrylic unmix mode
         let bg = 0x0020_2020; // dark Fluent background
         assert_eq!(unmix_pixel(bg, bg), 0); // untouched background -> pure DWM Acrylic glass
         let hover = unmix_pixel(bg, 0x002E_2E2E); // subtle hover pill -> soft translucent glass
@@ -5616,24 +5695,28 @@ mod opacity_tests {
         assert_eq!(dark_text, 0xFF00_0000);
     }
 
-    /// The window must keep getting WM_PAINT and switch cleanly between Acrylic and opaque modes.
+    /// The window must keep getting WM_PAINT and switch cleanly between opaque, original layered, and opt-in Acrylic modes.
     #[test]
     fn a_window_changes_between_both_layered_modes() {
         unsafe {
             let class = wide("STATIC");
-            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 20, null_mut(), null_mut(), null_mut(), null());
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 20, null_mut(), null_mut(), null_mut(), null());
             assert!(!w.is_null());
             ShowWindow(w, SW_SHOWNOACTIVATE);
-            for acrylic in [true, false, true] {
-                layer(w, acrylic);
+            for (per_pixel, acrylic) in [(true, false), (false, false), (true, true), (true, false)] {
+                layer(w, per_pixel, acrylic);
                 assert_ne!(GetUpdateRect(w, null_mut(), 0), 0, "nothing to paint");
                 let wdc = GetDC(w);
                 let dc = CreateCompatibleDC(wdc);
-                let (bmp, bits) = back_buffer(wdc, 40, 20, acrylic);
+                let (bmp, bits) = back_buffer(wdc, 40, 20, per_pixel);
                 let old = SelectObject(dc, bmp);
                 let bg = background(bits, 40, 20);
-                assert!(present(w, wdc, dc, bits, &bg, RECT { left: 0, top: 0, right: 40, bottom: 20 }, 128));
-                assert_eq!(GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_LAYERED as isize), 0);
+                assert!(present_mode(w, wdc, dc, bits, &bg, RECT { left: 0, top: 0, right: 40, bottom: 20 }, 128, acrylic));
+                if acrylic {
+                    assert_eq!(GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_LAYERED as isize), 0);
+                } else {
+                    assert_ne!(GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_LAYERED as isize), 0);
+                }
                 SelectObject(dc, old);
                 DeleteObject(bmp);
                 DeleteDC(dc);

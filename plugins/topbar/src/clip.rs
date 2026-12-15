@@ -23,13 +23,10 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 struct St {
     orig: HBITMAP,
     dim: HBITMAP,
-    vx: i32,
-    vy: i32,
     w: i32,
     h: i32,
     from: Option<(i32, i32)>,
     to: (i32, i32),
-    record: bool,
 }
 
 thread_local! {
@@ -46,24 +43,16 @@ fn sel() -> Option<RECT> {
 }
 
 pub fn start() {
-    start_mode(false);
-}
-
-pub fn start_record() {
-    start_mode(true);
-}
-
-fn start_mode(record: bool) {
     if BUSY.swap(true, Relaxed) {
         return;
     }
-    std::thread::spawn(move || {
-        unsafe { run(record) };
+    std::thread::spawn(|| {
+        unsafe { run() };
         BUSY.store(false, Relaxed);
     });
 }
 
-unsafe fn run(record: bool) {
+unsafe fn run() {
     // physical pixels on every monitor: with system awareness a secondary monitor at another scale is cut short (#77)
     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _);
     let (vx, vy, w, h) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
@@ -86,7 +75,7 @@ unsafe fn run(record: bool) {
     }
     DeleteObject(black);
     ReleaseDC(null_mut(), scr);
-    ST.set(Some(St { orig, dim, vx, vy, w, h, from: None, to: (0, 0), record }));
+    ST.set(Some(St { orig, dim, w, h, from: None, to: (0, 0) }));
 
     let (cls, hi) = (super::wide("WinRustClip"), GetModuleHandleW(null()));
     let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -150,25 +139,15 @@ unsafe fn dirty(hw: HWND, before: Option<RECT>) {
     InvalidateRect(hw, &RECT { left: r.left - 3, top: r.top - 3, right: r.right + 3, bottom: r.bottom + 3 }, 0);
 }
 
-/// Cuts the selected region out of the desktop copy (screenshot) or hands screen coords to `rec` (video).
+/// Cuts the selected region out of the desktop copy and hands it on.
 unsafe fn finish(hw: HWND) {
-    let (r, orig, vx, vy, record) = match (sel(), ST.with_borrow(|s| s.as_ref().map(|s| (s.orig, s.vx, s.vy, s.record)))) {
-        (Some(r), Some((o, vx, vy, rec))) => (r, o, vx, vy, rec),
+    let (r, orig) = match (sel(), ST.with_borrow(|s| s.as_ref().map(|s| s.orig))) {
+        (Some(r), Some(o)) => (r, o),
         _ => return DestroyWindow_(hw),
     };
     let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-    if rw < 16 || rh < 16 {
-        if !record && rw >= 3 && rh >= 3 {
-            // allow tiny screenshots, require at least 16x16 for H.264 video
-        } else {
-            return DestroyWindow_(hw);
-        }
-    }
-    if record {
-        DestroyWindow_(hw);
-        let screen_rect = RECT { left: vx + r.left, top: vy + r.top, right: vx + r.right, bottom: vy + r.bottom };
-        super::rec::begin(screen_rect);
-        return;
+    if rw < 3 || rh < 3 {
+        return DestroyWindow_(hw); // a click, not a drag
     }
     let scr = GetDC(null_mut());
     let (src, dst) = (CreateCompatibleDC(scr), CreateCompatibleDC(scr));
