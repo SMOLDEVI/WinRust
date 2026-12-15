@@ -345,6 +345,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     relook(true);
                 }),
                 toggle(t!("Пуск перед поиском и задачами", "Start before Search and Task View", ja: "スタートを検索とタスク ビューの前に", pt: "Iniciar antes da Pesquisa e da Visão de Tarefas", zh: "开始按钮在搜索和任务视图之前", es: "Inicio antes de Buscar y Vista de tareas", de: "Start vor Suche und Aufgabenansicht", fr: "Démarrer avant Recherche et Affichage des tâches", tr: "Başlat, Arama ve Görev Görünümü'nden önce", tw: "「開始」按鈕位於「搜尋」和「工作檢視」之前", ko: "시작 버튼을 검색 및 작업 보기 앞에 배치"), crate::opt(Opt::StartFirst) != 0, tb(|| flip(Opt::StartFirst))),
+                toggle(t!("Полноэкранное меню Пуск (Launchpad)", "Fullscreen Start menu (Launchpad)", ja: "全画面スタートメニュー (Launchpad)", pt: "Menu Iniciar em tela cheia (Launchpad)", zh: "全屏开始菜单 (Launchpad)", es: "Menú Inicio en pantalla completa (Launchpad)", de: "Vollbild-Startmenü (Launchpad)", fr: "Menu Démarrer plein écran (Launchpad)", tr: "Tam ekran Başlat menüsü (Launchpad)", tw: "全螢幕開始功能表 (Launchpad)", ko: "전체 화면 시작 메뉴 (Launchpad)"), crate::opt(Opt::FullStart) != 0, || {
+                    flip(Opt::FullStart);
+                    fly::close();
+                }),
                 toggle(t!("Не группировать окна (показывать заголовки)", "Never combine taskbar buttons (show labels)", ja: "タスクバーのボタンを結合しない（ラベルを表示）", pt: "Nunca combinar botões (mostrar títulos)", zh: "从不合并任务栏按钮（显示标题）", es: "No combinar nunca los botones de la barra (mostrar etiquetas)", fr: "Ne pas combiner les boutons de la barre des tâches (afficher les libellés)", ko: "작업 표시줄 단추를 합치지 않음 (레이블 표시)"), crate::opt(Opt::NeverCombine) != 0, || {
                     flip(Opt::NeverCombine);
                     refresh_buttons();

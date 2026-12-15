@@ -36,6 +36,7 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
+mod start_full; // opt-in instant fullscreen Launchpad Start menu over GPU DWM Acrylic
 mod thumbs;
 mod preview_material;
 mod wmi;
@@ -240,8 +241,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic }
-pub(crate) const OPTS: [(Opt, &str); 28] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart }
+pub(crate) const OPTS: [(Opt, &str); 29] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -270,6 +271,7 @@ pub(crate) const OPTS: [(Opt, &str); 28] = [
     (Opt::RecFollow, "topbar-rec-follow.txt"), // 1: smooth-pan the Win+Shift+R recording region when the cursor leaves it
     (Opt::RecFollowSpeed, "topbar-rec-follow-speed.txt"), // 0 smooth, 1 medium, 2 fast
     (Opt::Acrylic, "topbar-acrylic.txt"), // 1: enable native Windows 11 DWM Acrylic blur on top of the bar & Dynamic Island
+    (Opt::FullStart, "topbar-full-start.txt"), // 1: instant fullscreen Launchpad Start menu over DWM Acrylic
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -5265,6 +5267,7 @@ fn main() {
         load_pins();
         fly::init(GetModuleHandleW(null()));
         thread::spawn(fly::load_apps);
+        start_full::warm_recent();
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());

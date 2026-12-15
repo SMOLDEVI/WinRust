@@ -680,15 +680,45 @@ pub fn start_pin(path: &str) -> bool {
 }
 
 pub fn is_open(k: Kind) -> bool {
-    FLY.get() == Some(k)
+    FLY.get() == Some(k) || (k == Kind::Start && crate::start_full::is_open())
 }
 
 pub fn has_text_input() -> bool {
-    matches!(FLY.get(), Some(Kind::Start)) || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
+    matches!(FLY.get(), Some(Kind::Start))
+        || crate::start_full::is_open()
+        || (FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some()))
 }
 
 pub fn any_open() -> bool {
-    FLY.get().is_some()
+    FLY.get().is_some() || crate::start_full::is_open()
+}
+
+pub(crate) fn record_start_deact() {
+    DEACT.set((Some(Kind::Start), unsafe { now_ms() }));
+}
+
+/// Non-blocking snapshot of cached Start apps for the fullscreen Launchpad; refreshes in background when stale.
+pub(crate) fn snapshot_apps() -> Vec<crate::start_full::FullApp> {
+    pinned_load();
+    let apps = APPS.lock().unwrap();
+    let empty = apps.is_empty();
+    let stale = unsafe { now_ms() }.saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
+    let out = apps
+        .iter()
+        .filter(|a| !a.is_group && !a.loose)
+        .map(|a| crate::start_full::FullApp {
+            name: a.name.clone(),
+            lower: a.lower.clone(),
+            initials: a.initials.clone(),
+            path: a.path.clone(),
+            path_str: a.path_str.clone(),
+        })
+        .collect();
+    drop(apps);
+    if empty || stale {
+        std::thread::spawn(load_apps);
+    }
+    out
 }
 
 pub(super) unsafe fn invalidate() {
@@ -1606,6 +1636,7 @@ pub fn context_menu(x: i32) {
 
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
+    crate::start_full::close();
     let h = FH.replace(null_mut());
     FLY.set(None);
     START_HW.store(0, Relaxed);
@@ -1737,6 +1768,15 @@ unsafe fn begin_state_reads(hw: HWND, k: Kind) {
 }
 
 pub fn toggle(k: Kind) {
+    if k == Kind::Start && crate::opt(crate::Opt::FullStart) != 0 {
+        if crate::start_full::is_open() {
+            crate::start_full::close();
+        } else {
+            close();
+            crate::start_full::toggle();
+        }
+        return;
+    }
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
