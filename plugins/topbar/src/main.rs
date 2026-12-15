@@ -240,8 +240,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts }
-pub(crate) const OPTS: [(Opt, &str); 25] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed }
+pub(crate) const OPTS: [(Opt, &str); 27] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -267,6 +267,8 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
     (Opt::IslandHideToasts, "topbar-island-hide-toasts.txt"), // 1: hide duplicate standard Windows toast popups when Island is on
+    (Opt::RecFollow, "topbar-rec-follow.txt"), // 1: smooth-pan the Win+Shift+R recording region when the cursor leaves it
+    (Opt::RecFollowSpeed, "topbar-rec-follow-speed.txt"), // 0 smooth, 1 medium, 2 fast
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
