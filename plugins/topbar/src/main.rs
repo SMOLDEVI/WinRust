@@ -20,6 +20,7 @@ extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
+mod rec;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -51,7 +52,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Globalization::{GetDateFormatW, GetLocaleInfoW, GetTimeFormatW},
     Graphics::{
-        Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute},
+        Dwm::{DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::*,
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
@@ -66,7 +67,7 @@ use windows_sys::Win32::{
         SystemInformation::{GetLocalTime, GetTickCount64},
         Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
     },
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::MARGINS, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 /// A corner radius in logical px, 0 in the square styles.
@@ -101,32 +102,39 @@ unsafe fn side_x(w: i32) -> i32 {
 unsafe fn axis_len() -> i32 {
     GetSystemMetrics(if vert() { SM_CYSCREEN } else { SM_CXSCREEN })
 }
-/// Gap under the floating dock.
-fn dock_gap() -> i32 {
-    if dock() { sc(8) } else { 0 }
+/// True only for the floating dock pill; standard taskbar is flush, full-width, and square like native Windows 11.
+pub(crate) fn rounded_bar() -> bool {
+    dock()
 }
-/// Screen x and width of the bar: the whole screen, or the dock in the middle.
+/// Gap between the floating bar and the screen edge.
+pub(crate) fn dock_gap() -> i32 {
+    if dock() { sc(8) } else if !vert() && rounded_bar() { sc(4) } else { 0 }
+}
+/// Screen x and width of the bar: floating rounded inset on modern styles, dock pill in Dock, full width when square.
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
     if dock() {
         let w = (cx * 3 / 5).max(sc(720)).min(cx);
         ((cx - w) / 2, w)
+    } else if rounded_bar() {
+        let inset = sc(6);
+        (inset, (cx - 2 * inset).max(1))
     } else {
         (0, cx)
     }
 }
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
 unsafe fn bar_y() -> i32 {
-    if at_top() { -bar_off() } else { bar_top() + bar_off() }
+    if at_top() { dock_gap() - bar_off() } else { bar_top() + bar_off() }
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
-    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
+    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_top() + bar_h() + sc(8) } else { bar_top() - sc(8) - h }
 }
 /// Height in px a popup next to the bar can take without leaving the screen (8 px kept free at both ends).
 unsafe fn pop_room() -> i32 {
     let sh = GetSystemMetrics(SM_CYSCREEN);
-    if vert() { sh - sc(16) } else if at_top() { sh - bar_h() - sc(16) } else { bar_top() - sc(16) }
+    if vert() { sh - sc(16) } else if at_top() { sh - bar_top() - bar_h() - sc(16) } else { bar_top() - sc(16) }
 }
 const GOOD: u32 = winrust_common::style::GOOD;
 const BAD: u32 = winrust_common::style::BAD;
@@ -232,8 +240,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim }
-pub(crate) const OPTS: [(Opt, &str); 24] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -258,6 +266,7 @@ pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::Island, "topbar-island.txt"), // the Dynamic Island at the top of the screen
     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
+    (Opt::IslandHideToasts, "topbar-island-hide-toasts.txt"), // 1: hide duplicate standard Windows toast popups when Island is on
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -372,8 +381,11 @@ fn sc(v: i32) -> i32 {
 fn icon_sc(v: i32) -> i32 {
     sc((v as f32 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1)
 }
+pub(crate) fn compact_bar() -> bool {
+    i18n::style::bar_size() == 3
+}
 fn bar_h() -> i32 {
-    let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
+    let d = [-6, 0, 8, -20][i18n::style::bar_size() as usize % 4]; // small / normal / large / compact (28 px)
     if vert() { sc(60 + d) } else { sc(BAR_H + d) }
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
@@ -401,13 +413,14 @@ fn clock_w() -> i32 {
         w
     }
 }
-/// The cell of the clock: the wider of its two lines plus the same air on both sides.
+/// The cell of the clock: the wider of its two lines (or both side-by-side in 28 px compact mode) plus the same air on both sides.
 fn clock_cell_w(tw: i32, dw: i32) -> i32 {
-    (tw.max(dw) + 2 * sc(CLOCK_PAD)).max(sc(CLOCK_MIN))
+    let inner = if compact_bar() { tw + sc(6) + dw } else { tw.max(dw) };
+    (inner + 2 * sc(CLOCK_PAD)).max(sc(CLOCK_MIN))
 }
 /// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
 unsafe fn bar_top() -> i32 {
-    if at_top() { 0 } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
+    if at_top() { dock_gap() } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
 }
 
 // ---------- taskbar / appbar ----------
@@ -1105,7 +1118,7 @@ unsafe fn place(hwnd: HWND) {
     ab.hWnd = hwnd;
     // the reserved strip: the bar itself plus the dock's gap under it
     // the dock reserves nothing: maximized windows take the whole screen and the dock slides away over them
-    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() };
+    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() + dock_gap() };
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
@@ -1134,9 +1147,8 @@ unsafe fn place(hwnd: HWND) {
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
-    // the dock has rounded corners, the other styles are a plain strip. DWM smooths them; a window region is a 1-bit mask
-    // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
-    let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
+    // Hardware DWM rounded corners on Windows 11 for all modern styles; square styles stay flat-edged.
+    let corner: i32 = if rounded_bar() { 2 } else { 1 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / do-not-round
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
     if vert() {
@@ -1441,8 +1453,8 @@ unsafe fn msix_exe_icon(exe: &str) -> HICON {
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
     match opt(Opt::AppIconPx) {
-        // follows the bar size the way Explorer's does: 16 / 24 / 32 px
-        0 => icon_sc([16, 24, 32][i18n::style::bar_size() as usize % 3]),
+        // follows the bar size the way Explorer's does: 16 / 24 / 32 px (and 16 px for 28 px compact)
+        0 => icon_sc([16, 24, 32, 16][i18n::style::bar_size() as usize % 4]),
         px => sc(app_icon_px(px)),
     }
 }
@@ -2056,7 +2068,7 @@ fn refresh_status() {
             announce();
         }
         if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
-            notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
+            notif::poll(); // Dynamic Island uses event-driven WAL watcher (0% idle CPU); WinRT poll only without Explorer
         }
         // no icons yet (apps started before us, or explorer restarted): ask them to register again. Every 4 s for the first
         // minute, then once a minute: a PC with no tray apps at all should not wake every window in the session forever
@@ -2379,10 +2391,10 @@ fn layout(w: i32) -> Layout {
     let sl = i18n::style::start_left();
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
-    let sz_idx = i18n::style::bar_size() as usize % 3;
+    let sz_idx = i18n::style::bar_size() as usize % 4;
     if show_labels() {
         let labeled: Vec<bool> = BTNS.with_borrow(|b| b.iter().take(primary_n()).enumerate().map(|(i, b)| i > 0 && !b.wins.is_empty()).collect());
-        let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8][sz_idx]), sc(160 + [-12, 0, 20][sz_idx]));
+        let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8, -14][sz_idx]), sc(160 + [-12, 0, 20, -24][sz_idx]));
         let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
         let compact_n = lead + i32::from(!sl) + idle_pins;
@@ -2534,12 +2546,12 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
     ease(v)
 }
 
-/// Rounded highlight that fades in and out; `from` is the colour it sits on. A click also flashes it in the accent colour.
+/// Rounded highlight that fades in and out; `from` is the colour it sits on. Kept subtle like native Windows 11.
 unsafe fn glow(dc: HDC, key: i32, on: bool, r: RECT, from: u32, to: u32, rad: i32) {
     let t = hv(key, on);
     let p = press_t(key);
     if t > 0.01 || p > 0.0 {
-        fill(dc, r, mix(mix(from, to, t), pal().accent, 0.5 * p), rad);
+        fill(dc, r, mix(mix(from, to, t * 0.55), pal().accent, 0.25 * p), rad.min(sc(4)));
     }
 }
 
@@ -2786,7 +2798,7 @@ unsafe fn fs_update(hwnd: HWND) {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let over = if vert() {
         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
+    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() + dock_gap() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
     let hides = match i18n::style::autohide_mode() {
         i18n::style::AutoHide::Always => true,
         i18n::style::AutoHide::Smart => !fly::any_open() && front_covers(hwnd, bar_area()),
@@ -3077,9 +3089,56 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
 
 /// Window events (WINEVENT_OUTOFCONTEXT: delivered on the bar's thread inside GetMessageW). Instead of enumerating every
 /// window twice a second, the bar looks again ~30 ms after something that can change a button happened.
+static SUPPRESS_TOAST_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe fn hide_windows_toast_window(w: HWND) -> bool {
+    let mut cls = [0u16; 64];
+    let clen = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32);
+    if clen <= 0 || String::from_utf16_lossy(&cls[..clen as usize]) != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    let mut ttl = [0u16; 64];
+    let tlen = GetWindowTextW(w, ttl.as_mut_ptr(), ttl.len() as i32);
+    let tl = if tlen > 0 { String::from_utf16_lossy(&ttl[..tlen as usize]).to_lowercase() } else { String::new() };
+    let exe = exe_of(w).to_lowercase();
+    let is_toast_host = exe.ends_with("\\shellhost.exe") || exe.ends_with("\\shellexperiencehost.exe");
+    let explicit_title = tl == "новое уведомление" || tl == "new notification";
+    if explicit_title || (is_toast_host && tl == "desktopwindowxamlsource") {
+        let mut r: RECT = zeroed();
+        GetWindowRect(w, &mut r);
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+        // Only hide compact bottom-right toast popups (Action Center / Quick Settings are taller than 400 px)
+        if explicit_title || (ww > 0 && ww <= sc(520) && wh > 0 && wh <= sc(380) && r.right >= sw - sc(80) && r.bottom >= sh - sc(460)) {
+            ShowWindow(w, SW_HIDE);
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn sweep_windows_toasts() {
+    unsafe extern "system" fn each(w: HWND, _: LPARAM) -> i32 {
+        if IsWindowVisible(w) != 0 {
+            hide_windows_toast_window(w);
+        }
+        1
+    }
+    EnumWindows(Some(each), 0);
+}
+
 unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
+    }
+    // Windows 11 XAML toast banners appear via EVENT_OBJECT_SHOW (0x8002) or EVENT_OBJECT_UNCLOAKED (0x8018)
+    if matches!(ev, 0x8002 | 0x8018) && opt(Opt::Island) != 0 && opt(Opt::IslandHideToasts) != 0 && opt(Opt::NoToasts) == 0 {
+        if hide_windows_toast_window(w) {
+            return;
+        }
+    }
+    if ev == 0x0003 {
+        island::on_foreground_change(w);
     }
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) {
         sw_remove_window(w); // EVENT_OBJECT_DESTROY / HIDE (including apps that close to the tray)
@@ -3219,7 +3278,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
+        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg * 0.55), pal().accent, 0.25 * pg), sc(4));
     }
     SelectObject(dc, f_bold);
     LANG_LABEL.with_borrow(|label| text(dc, label, cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER));
@@ -3269,7 +3328,8 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let acrylic = bar_alpha() < 255;
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), acrylic));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -3283,27 +3343,10 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     bmp = CreateCompatibleBitmap(wdc, cr.right, h);
     SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
     BG.set((dc, bmp, key));
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
-    if vert() {
-        fill(dc, cr, pal().bg, 0);
-    } else {
-        for y in 0..h {
-            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
-        }
-    }
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
-    if vert() {
-        // the hairline faces the windows
-        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
-        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
-    }
-    let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
-    if !vert() {
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
-    }
-    if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+    // Clean, uniform flat surface (no Win7 gradient); DWM Acrylic provides the real frosted glass behind it.
+    fill(dc, cr, pal().bg, 0);
+    if !acrylic {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     }
     dc
 }
@@ -3316,7 +3359,9 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
+    let compact = compact_bar();
+    let acrylic = bar_alpha() < 255;
+    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ (u64::from(compact) << 16) ^ (u64::from(acrylic) << 17);
     let (fonts, k) = FONTS.get();
     if k == key {
         return fonts;
@@ -3325,28 +3370,92 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
         DeleteObject(f);
     });
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
-    let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
+    // Grayscale AA (4) avoids ClearType RGB subpixel fringing when unmixed onto translucent Acrylic glass.
+    let quality = if acrylic { 4 } else { 5 };
+    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, quality, 0, f.as_ptr());
+    let (base_txt, base_sm, base_glyph) = if compact { (12, 11, 14.0) } else { (13, 12, 16.0) };
+    let icon_px = (base_glyph * icon_size as f32 / 100.0).round() as i32;
+    let fonts = [font(&face, base_txt * pct / 100, 400), font(&face, base_sm * pct / 100, 400), font(&gface, icon_px, 400), font(&face, base_txt * pct / 100, 600)];
     FONTS.set((fonts, key));
     fonts
 }
 
-/// A layered window is driven either by SetLayeredWindowAttributes or by UpdateLayeredWindow; changing over takes a
-/// fresh WS_EX_LAYERED. GetLayeredWindowAttributes succeeds only in the first mode.
-unsafe fn layer(hwnd: HWND, per_pixel: bool) {
-    if (GetLayeredWindowAttributes(hwnd, null_mut(), null_mut(), null_mut()) != 0) == per_pixel {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut core::ffi::c_void,
+    cb_data: usize,
+}
+
+/// Applies or clears native Windows 11 DWM Acrylic blur behind a topmost/no-activate taskbar window.
+pub(crate) unsafe fn set_acrylic(hwnd: HWND, enable: bool, bg_colorref: u32, opacity_pct: u8) {
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if user32.is_null() {
+        return;
+    }
+    let Some(proc_ptr) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr() as *const u8) else {
+        return;
+    };
+    let set_wca: SetWcaFn = core::mem::transmute(proc_ptr);
+    let mut policy = if enable {
+        // Map bar_opacity (30..=99) to crisp translucent Windows 11 Acrylic tint alpha (24..=185).
+        // Win32 COLORREF is already 0x00BBGGRR, matching AccentPolicy's 0xAABBGGRR format.
+        let tint_a = ((opacity_pct as u32 * 145) / 100).clamp(24, 185);
+        AccentPolicy {
+            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            accent_flags: 2,
+            gradient_color: (tint_a << 24) | (bg_colorref & 0x00FF_FFFF),
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: 0, // ACCENT_DISABLED
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: (&mut policy as *mut AccentPolicy).cast(),
+        cb_data: size_of::<AccentPolicy>(),
+    };
+    set_wca(hwnd, &mut data);
+}
+
+/// Configures native Windows 11 DWM Acrylic, dark chrome, rounded corners, and subtle border on the bar window.
+unsafe fn layer(hwnd: HWND, acrylic: bool) {
+    // Non-layered window enables GPU-composited DWM Acrylic + hardware rounded corners + fast BitBlt.
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ex & (WS_EX_LAYERED as isize) != 0 {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
     }
-    if !per_pixel {
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    }
+    let margins = if acrylic {
+        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    } else {
+        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 }
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    let dark: i32 = i32::from(!style().light());
+    let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    let corner: i32 = if rounded_bar() { 2 } else { 1 }; // DWMWCP_ROUND / DWMWCP_DONOTROUND
+    let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+    let border: u32 = if rounded_bar() { pal().line } else { 0xFFFF_FFFE }; // subtle Fluent rim / DWMWA_COLOR_NONE
+    let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4); // DWMWA_BORDER_COLOR
+    set_acrylic(hwnd, acrylic, pal().bg, i18n::style::bar_opacity());
     InvalidateRect(hwnd, null(), 0);
 }
 
-/// The bar's back buffer. For per-pixel alpha it is a 32-bit DIB whose pixels `present` can read.
+/// The bar's back buffer. For Acrylic compositing it is a 32-bit DIB whose pixels `present` unmixes into premultiplied alpha.
 pub(crate) unsafe fn back_buffer(wdc: HDC, w: i32, h: i32, per_pixel: bool) -> (HBITMAP, *mut u32) {
     if !per_pixel {
         return (CreateCompatibleBitmap(wdc, w, h), null_mut());
@@ -3360,7 +3469,7 @@ pub(crate) unsafe fn back_buffer(wdc: HDC, w: i32, h: i32, per_pixel: bool) -> (
     (bmp, bits as *mut u32)
 }
 
-/// The background alone, taken before anything is drawn over it; empty without per-pixel alpha.
+/// The background alone, taken before anything is drawn over it; empty when opaque.
 pub(crate) unsafe fn background(bits: *mut u32, w: i32, h: i32) -> Vec<u32> {
     if bits.is_null() {
         return Vec::new();
@@ -3371,38 +3480,47 @@ pub(crate) unsafe fn background(bits: *mut u32, w: i32, h: i32) -> Vec<u32> {
     px.to_vec()
 }
 
-/// One premultiplied pixel: the background fades to `a`, whatever was drawn over it stays solid. GDI leaves alpha 0
-/// on what it draws, so a pixel counts as drawn when its colour differs from the background's.
-fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
-    let (rgb, fa, a) = (fg & 0x00FF_FFFF, fg >> 24, a as u32);
-    if fa == 0 {
-        if rgb != bg {
-            return 0xFF00_0000 | rgb;
-        }
-        let ch = |s: u32| (((bg >> s) & 255) * a / 255) << s;
-        return (a << 24) | ch(16) | ch(8) | ch(0);
+/// Porter-Duff color unmixing against flat `bg`: recovers clean premultiplied BGRA over transparent DWM Acrylic glass.
+/// - Untouched background pixels (`fg == bg`) become `0x00000000` (100% uniform hardware Acrylic blur).
+/// - Subtle hover/active/widget pills become silky translucent Fluent glass highlights instead of opaque cutouts.
+/// - Anti-aliased text and icons keep exact per-pixel coverage with zero halos.
+pub(crate) fn unmix_pixel(bg: u32, fg: u32) -> u32 {
+    let rgb = fg & 0x00FF_FFFF;
+    if rgb == bg {
+        return 0;
     }
-    // drawn with alpha (icons): keep it, scaled-down background showing through the rest
-    let out = fa + a * (255 - fa) / 255;
-    let ch = |s: u32| {
-        let less = ((bg >> s) & 255) * (255 - fa) * (255 - a) / (255 * 255);
-        ((rgb >> s) & 255).saturating_sub(less).min(out) << s
+    let need = |s: u32| -> u32 {
+        let f = (rgb >> s) & 255;
+        let b = (bg >> s) & 255;
+        if f > b {
+            let denom = (255 - b).max(1);
+            ((f - b) * 255 + denom / 2) / denom
+        } else if f < b {
+            let denom = b.max(1);
+            ((b - f) * 255 + denom / 2) / denom
+        } else {
+            0
+        }
     };
-    (out << 24) | ch(16) | ch(8) | ch(0)
+    let a = need(16).max(need(8)).max(need(0)).clamp(1, 255);
+    let inv = 255 - a;
+    let ch = |s: u32| {
+        let f = (rgb >> s) & 255;
+        let b = (bg >> s) & 255;
+        let bg_part = (b * inv + 127) / 255;
+        f.saturating_sub(bg_part).min(a) << s
+    };
+    (a << 24) | ch(16) | ch(8) | ch(0)
 }
 
-/// Puts the back buffer on screen: a plain copy, or with per-pixel alpha `alpha` of 255 for the background.
-pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8) -> bool {
-    if bits.is_null() {
-        return BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0;
+/// Puts the back buffer on screen: plain copy when opaque, or Porter-Duff unmixed premultiplied BGRA over DWM Acrylic.
+pub(crate) unsafe fn present(_hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, _alpha: u8) -> bool {
+    if !bits.is_null() {
+        GdiFlush();
+        let px = std::slice::from_raw_parts_mut(bits, bg.len());
+        px.iter_mut().zip(bg).for_each(|(p, &b)| *p = unmix_pixel(b, *p));
     }
-    GdiFlush();
-    let px = std::slice::from_raw_parts_mut(bits, bg.len());
-    px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
-    let size = SIZE { cx: cr.right, cy: cr.bottom };
-    let from = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0
 }
 
 /// The background's alpha for the chosen bar opacity.
@@ -3421,9 +3539,19 @@ unsafe fn paint(hwnd: HWND) {
     let dc = CreateCompatibleDC(wdc);
     let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
     let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+    // the background is uniform flat pal().bg; draw the crisp 1px Fluent edge hairline after snapshotting `bg`
+    // so it unmixes cleanly as a subtle translucent glass rim over Acrylic.
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     let bg = background(bits, cr.right, h);
+    if !rounded_bar() {
+        if vert() {
+            let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
+            fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
+        } else {
+            let edge = if at_top() { h - 1 } else { 0 };
+            fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+        }
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -3436,7 +3564,9 @@ unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    let compact = compact_bar();
+    let pad_y = if compact { sc(2) } else { sc(4) };
+    let (top, bot) = (pad_y, h - pad_y);
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
@@ -3471,21 +3601,22 @@ unsafe fn paint(hwnd: HWND) {
             let (th, ta, tp) = (if lifted { 1.0 } else { hv(i as i32, hot == i as i32) }, hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 let base = if labeled { mix(pal().bg, pal().text, 0.05) } else { pal().bg };
-                fill(dc, r, mix(mix(mix(base, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                fill(dc, r, mix(mix(mix(base, pal().hover, th * 0.55), active_bg, ta * 0.75), pal().accent, 0.25 * tp), sc(4));
             } else if labeled {
-                fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
+                fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(4));
             }
             if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                fill(dc, r, mix(pal().bg, pal().accent, 0.35), sc(4));
             }
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
-                let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
+                let tile_base = if compact { 6 } else { 8 };
+                let t = ((icon_sc(tile_base) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
                 let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
                 let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
                 for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(if compact { 2 } else { 3 }));
                 }
                 continue;
             }
@@ -3495,7 +3626,7 @@ unsafe fn paint(hwnd: HWND) {
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             if labeled {
-                let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
+                let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(if compact { 4 } else { 8 })).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
                 let ix = x + sc(8);
                 if !ic.is_null() {
                     DrawIconEx(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
@@ -3504,24 +3635,25 @@ unsafe fn paint(hwnd: HWND) {
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
                 let pw = sc(8) + (sc(16) as f32 * ta) as i32;
-                let py = bot - sc(4);
+                let (py, ph) = if compact { (bot - sc(2), sc(2).max(1)) } else { (bot - sc(4), sc(3)) };
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
+                fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + ph }, col, ph);
             } else {
                 // squeezes a little on click, lifts a pixel on hover; the size itself never changes
-                let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32 * (1.0 - 0.10 * tp)) as i32;
+                let isz = (icon_px().min(bw - sc(6)).min((bot - top - sc(if compact { 6 } else { 4 })).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
+                let y_shift = if compact { sc(1) } else { sc(2) };
                 if !ic.is_null() {
-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - y_shift - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                     let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
-                    let py = bot - sc(4);
+                    let (py, ph) = if compact { (bot - sc(2), sc(2).max(1)) } else { (bot - sc(4), sc(3)) };
                     let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                    fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
+                    fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + ph }, col, ph);
                     if b.wins.len() > 1 {
                         // a second, shorter pill: more than one window behind this button
-                        fill(dc, RECT { left: x + (bw + pw) / 2 + sc(2), top: py, right: x + (bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
+                        fill(dc, RECT { left: x + (bw + pw) / 2 + sc(2), top: py, right: x + (bw + pw) / 2 + sc(5), bottom: py + ph }, col, ph);
                     }
                 }
             }
@@ -3530,7 +3662,8 @@ unsafe fn paint(hwnd: HWND) {
     });
 
     // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+    let sep_h = if compact { sc(6) } else { sc(9) };
+    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sep_h, right: l.apps.0 - sc(5) + 1, bottom: mid + sep_h }, pal().line, 0);
 
     // tray apps
     glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
@@ -3562,7 +3695,7 @@ unsafe fn paint(hwnd: HWND) {
     let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
+        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg * 0.55), pal().accent, 0.25 * pg), sc(4));
     }
     let x = tb.left + sc(SYS_LANG);
     SelectObject(dc, f_bold);
@@ -3587,14 +3720,25 @@ unsafe fn paint(hwnd: HWND) {
         text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
-    // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
+    // time (semibold) over the date (dimmed), or side-by-side on a single line in 28 px compact mode
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if compact {
+        let tw = text_size(dc, f_bold, &tm).0;
+        let dw = text_size(dc, f_small, &dt).0;
+        let gap = sc(6);
+        let x0 = cb.left + ((cb.right - cb.left) - (tw + gap + dw)) / 2;
+        SelectObject(dc, f_bold);
+        text(dc, &tm, RECT { left: x0, top: cb.top, right: x0 + tw, bottom: cb.bottom }, pal().text, DT_LEFT);
+        SelectObject(dc, f_small);
+        text(dc, &dt, RECT { left: x0 + tw + gap, top: cb.top, right: x0 + tw + gap + dw, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_LEFT);
+    } else {
+        SelectObject(dc, f_bold);
+        text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+        SelectObject(dc, f_small);
+        text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    }
     }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
@@ -4669,14 +4813,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
-            let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
-            if !text.is_empty() && !fly::any_open() {
-                show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
-                SetTimer(hwnd, 6, 6000, None);
+            let fresh: Vec<notif::Note> = notif::FRESH.lock().unwrap().drain(..).collect();
+            if opt(Opt::Island) != 0 {
+                if opt(Opt::IslandHideToasts) != 0 {
+                    SUPPRESS_TOAST_UNTIL.store(GetTickCount64() + 2500, Relaxed);
+                    sweep_windows_toasts();
+                }
+                island::push_notifications(fresh);
+            } else if !EXPLORER_UP.load(Relaxed) && !fly::any_open() {
+                let text = fresh.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
+                if !text.is_empty() {
+                    show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
+                    SetTimer(hwnd, 6, 6000, None);
+                }
             }
         }
         SNIP if wp == 1 && opt(Opt::PrtScRegion) == 0 => screenshot_notice(hwnd),
         SNIP if wp == 2 => clip_notice(hwnd),
+        SNIP if wp == 3 => rec::toggle(),
+        SNIP if wp == 4 => rec::notice(hwnd),
         SNIP => clip::start(),
         VOLKEY => {
             if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
@@ -4922,7 +5077,7 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
@@ -5448,34 +5603,35 @@ mod opacity_tests {
 
     #[test]
     fn only_the_background_fades() {
-        let bg = 0x0064_3210;
-        assert_eq!(composite_pixel(bg, bg, 128), 0x8032_1908);
-        assert_eq!(composite_pixel(bg, 0x00FF_FFFF, 128), 0xFFFF_FFFF); // text
-        assert_eq!(composite_pixel(bg, 0xFF10_2030, 128), 0xFF10_2030); // an icon pixel
+        let bg = 0x0020_2020; // dark Fluent background
+        assert_eq!(unmix_pixel(bg, bg), 0); // untouched background -> pure DWM Acrylic glass
+        let hover = unmix_pixel(bg, 0x002E_2E2E); // subtle hover pill -> soft translucent glass
+        let hover_a = hover >> 24;
+        assert!((10..=24).contains(&hover_a), "hover alpha was {hover_a}");
+        let text = unmix_pixel(bg, 0x00FF_FFFF); // crisp white text -> fully opaque
+        assert_eq!(text, 0xFFFF_FFFF);
+        let dark_text = unmix_pixel(0x00F3_F3F3, 0x0000_0000); // black text on light Acrylic
+        assert_eq!(dark_text, 0xFF00_0000);
     }
 
-    /// The window must keep getting WM_PAINT and take each mode in turn, or the bar would stay invisible.
+    /// The window must keep getting WM_PAINT and switch cleanly between Acrylic and opaque modes.
     #[test]
     fn a_window_changes_between_both_layered_modes() {
         unsafe {
             let class = wide("STATIC");
-            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 20, null_mut(), null_mut(), null_mut(), null());
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 20, null_mut(), null_mut(), null_mut(), null());
             assert!(!w.is_null());
             ShowWindow(w, SW_SHOWNOACTIVATE);
-            for per_pixel in [true, false, true] {
-                layer(w, per_pixel);
+            for acrylic in [true, false, true] {
+                layer(w, acrylic);
                 assert_ne!(GetUpdateRect(w, null_mut(), 0), 0, "nothing to paint");
                 let wdc = GetDC(w);
                 let dc = CreateCompatibleDC(wdc);
-                let (bmp, bits) = back_buffer(wdc, 40, 20, per_pixel);
+                let (bmp, bits) = back_buffer(wdc, 40, 20, acrylic);
                 let old = SelectObject(dc, bmp);
                 let bg = background(bits, 40, 20);
                 assert!(present(w, wdc, dc, bits, &bg, RECT { left: 0, top: 0, right: 40, bottom: 20 }, 128));
-                if per_pixel {
-                    assert_eq!(GetLayeredWindowAttributes(w, null_mut(), null_mut(), null_mut()), 0);
-                } else {
-                    assert_ne!(GetLayeredWindowAttributes(w, null_mut(), null_mut(), null_mut()), 0);
-                }
+                assert_eq!(GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_LAYERED as isize), 0);
                 SelectObject(dc, old);
                 DeleteObject(bmp);
                 DeleteDC(dc);

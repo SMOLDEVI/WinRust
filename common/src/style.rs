@@ -789,10 +789,10 @@ fn size_file() -> Option<PathBuf> {
 static SIZE: AtomicU8 = AtomicU8::new(1);
 static SIZE_AT: AtomicU64 = AtomicU64::new(0);
 
-/// Height class of the topbar: 0 small, 1 normal (default), 2 large. Re-read once a second.
+/// Height class of the topbar: 0 small (42 px), 1 normal (48 px, default), 2 large (56 px), 3 compact (28 px). Re-read once a second.
 pub fn bar_size() -> u8 {
     if now_ms().saturating_sub(SIZE_AT.load(Relaxed)) > 1000 {
-        let v = size_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 2).unwrap_or(1);
+        let v = size_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 3).unwrap_or(1);
         SIZE.store(v, Relaxed);
         SIZE_AT.store(now_ms(), Relaxed);
     }
@@ -800,11 +800,11 @@ pub fn bar_size() -> u8 {
 }
 
 pub fn set_bar_size(v: u8) {
-    SIZE.store(v.min(2), Relaxed);
+    SIZE.store(v.min(3), Relaxed);
     SIZE_AT.store(now_ms(), Relaxed);
     if let Some(f) = size_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, v.min(2).to_string());
+        let _ = std::fs::write(f, v.min(3).to_string());
     }
 }
 

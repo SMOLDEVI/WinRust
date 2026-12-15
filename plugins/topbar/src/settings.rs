@@ -98,7 +98,7 @@ fn sections() -> [(&'static str, &'static str, &'static str); 8] {
         ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", es: "Posición y tamaño", de: "Position und Größe", fr: "Position et taille", tr: "Konum ve boyut", tw: "位置與大小", ko: "위치 및 크기"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小", es: "En qué borde de la pantalla y de qué tamaño", de: "An welchem Bildschirmrand und wie groß", fr: "Bord de l’écran et dimensions", tr: "Ekranın hangi kenarında, ne kadar büyük?", tw: "螢幕的哪一側，以及大小", ko: "작업 표시줄을 둘 화면 가장자리와 크기")),
         ("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮", es: "Botones de la barra", de: "Schaltflächen in der Leiste", fr: "Boutons de la barre", tr: "Çubuktaki düğmeler", tw: "工作列按鈕", ko: "작업 표시줄 버튼"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些", es: "Dónde van y cuáles se muestran", de: "Wo sie stehen und welche angezeigt werden", fr: "Leur position et ceux qui sont affichés", tr: "Nerede duracaklar ve hangileri görünecek?", tw: "按鈕的位置與顯示項目", ko: "버튼 위치와 표시할 항목")),
         ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知", es: "Ventanas y notificaciones", de: "Fenster und Benachrichtigungen", fr: "Fenêtres et notifications", tr: "Pencereler ve bildirimler", tw: "視窗與通知", ko: "창 및 알림"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为", es: "Cómo se comportan las ventanas, los monitores y las notificaciones", de: "Wie sich Fenster, Monitore und Benachrichtigungen verhalten", fr: "Comportement des fenêtres, des écrans et des notifications", tr: "Pencereler, ekranlar ve bildirimler nasıl davransın?", tw: "視窗、顯示器與通知的運作方式", ko: "창, 모니터 및 알림 동작 설정")),
-        ("\u{E7F8}", t!("Динамический остров", "Dynamic Island", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛"), t!("Капсула вверху экрана: часы, музыка, батарея", "A pill at the top of the screen: clock, music, battery", ja: "画面上部のピル: 時計、音楽、バッテリー", pt: "Uma cápsula no topo da tela: relógio, música, bateria", zh: "屏幕顶部的胶囊：时钟、音乐、电池")),
+        ("\u{E7F8}", t!("Динамический остров", "Dynamic Island", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛"), t!("Капсула вверху экрана: часы, музыка, уведомления, батарея", "A pill at the top of the screen: clock, music, notifications, battery", ja: "画面上部のピル: 時計、音楽、通知、バッテリー", pt: "Uma cápsula no topo da tela: relógio, música, notificações, bateria", zh: "屏幕顶部的胶囊：时钟、音乐、通知、电池")),
         ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", es: "El idioma de todos los programas de WinRust", de: "Die Sprache aller WinRust-Programme", fr: "Langue de tous les programmes WinRust", tr: "Tüm WinRust programlarının dili", tw: "所有 WinRust 程式的語言", ko: "모든 WinRust 프로그램의 언어")),
         ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", es: "Tema, colores, barra. Los aspectos guardados se conservan", de: "Design, Farben, Leiste. Gespeicherte Designs bleiben erhalten", fr: "Thème, couleurs et barre. Les apparences enregistrées sont conservées", tr: "Tema, renkler ve çubuk sıfırlanır. Kayıtlı görünümler kalır", tw: "佈景主題、色彩、工作列。已儲存的外觀會保留", ko: "테마, 색상, 작업 표시줄을 초기화합니다. 저장한 모양은 유지됩니다.")),
     ]
@@ -132,6 +132,7 @@ pub(crate) fn side_name(s: i18n::style::Side) -> &'static str {
 
 pub(crate) fn size_name(n: u8) -> &'static str {
     match n {
+        3 => t!("Компактная (28 px)", "Compact (28 px)", ja: "コンパクト (28 px)", pt: "Compacta (28 px)", zh: "紧凑 (28 px)", es: "Compacta (28 px)", de: "Kompakt (28 px)", fr: "Compacte (28 px)", tr: "Kompakt (28 px)", tw: "精簡 (28 px)", ko: "컴팩트 (28 px)"),
         0 => t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", es: "Pequeña", de: "Klein", fr: "Petit", tr: "Küçük", tw: "小", ko: "작게"),
         2 => t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", es: "Grande", de: "Groß", fr: "Grand", tr: "Büyük", tw: "大", ko: "크게"),
         _ => t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "보통"),
@@ -149,6 +150,7 @@ pub(crate) unsafe fn relook(moved: bool) {
         bar_anim(bar);
     }
     apply_opacity(bar);
+    crate::island::wake();
     InvalidateRect(bar, null(), 0);
 }
 
@@ -272,7 +274,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         2 => {
             let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
             let delays: Vec<_> = [500u32, 1000, 2000, 5000].into_iter().map(|ms| (ms, tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", tr: "{} sn", tw: "{} 秒", ko: "{}초", ms as f32 / 1000.0))).collect();
-            let sizes: Vec<_> = (0..3u8).map(|n| (n, size_name(n).to_string())).collect();
+            let sizes: Vec<_> = [3u8, 0, 1, 2].into_iter().map(|n| (n, size_name(n).to_string())).collect();
             let icons: Vec<_> = [50u8, 60, 70, 80, 90, 100].into_iter().map(|v| (v, pct(v))).collect();
             let mut app_icons = vec![(0u32, t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动").to_string())];
             app_icons.extend(crate::APP_ICON_SIZES.iter().map(|&v| (v, format!("{v} px"))));
@@ -402,7 +404,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::IslandSlim);
                     island::update();
                 }),
-                Row::new(t!("Наведите, чтобы раскрыть; клик закрепляет, правый клик сворачивает", "Hover to open it; a click keeps it open, a right click folds it", ja: "ポインターで展開、クリックで固定、右クリックでたたむ", pt: "Passe o mouse para abrir; um clique fixa, o botão direito recolhe", zh: "悬停展开；单击保持展开，右键收起"), Kind::Head, |_| {}),
+                toggle(t!("Прятать стандартные уведомления Windows", "Hide standard Windows toast popups", ja: "Windows の標準通知ポップアップを隠す", pt: "Ocultar notificações padrão do Windows", zh: "隐藏 Windows 默认通知弹窗", es: "Ocultar notificaciones estándar de Windows", de: "Standard-Windows-Benachrichtigungen ausblenden", fr: "Masquer les notifications Windows standard", tr: "Standart Windows bildirimlerini gizle", tw: "隱藏 Windows 預設通知快顯", ko: "기본 Windows 알림 팝업 숨기기"), crate::opt(Opt::IslandHideToasts) != 0, || {
+                    flip(Opt::IslandHideToasts);
+                }),
+                Row::new(t!("Наведите, чтобы раскрыть; клик закрепляет (клик мимо открепляет), правый клик сворачивает", "Hover to open it; a click pins it (clicking outside unpins), a right click folds it", ja: "ポインターで展開、クリックで固定（外をクリックで解除）、右クリックでたたむ", pt: "Passe o mouse para abrir; clique fixa (clicar fora solta), botão direito recolhe", zh: "悬停展开；单击固定（点击外部取消），右键收起"), Kind::Head, |_| {}),
             ]
         }
         6 => {

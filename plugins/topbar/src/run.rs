@@ -91,6 +91,14 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
             let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
+            let win_shift_r = k.vkCode == b'R' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
+            if win_shift_r {
+                WIN_ALONE.store(false, Relaxed);
+                keybd_event(0xE8, 0, 0, 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 3, 0); // wp 3: Win+Shift+R region video record toggle
+                return 1;
+            }
             if snip_key || win_shift_s {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
