@@ -26,6 +26,7 @@ pub(crate) struct Workspace {
     pub label: String,
     pub has_focus: bool,
     pub is_displayed: bool,
+    pub mon_rect: Option<[i32; 4]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +75,7 @@ fn repaint_bar_async() {
     if !bar.is_null() {
         unsafe { InvalidateRect(bar, null(), 0) };
     }
+    unsafe { second::invalidate() };
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +210,7 @@ fn ws_read_message(s: &mut TcpStream) -> WsEvent {
 }
 
 fn query_all(s: &mut TcpStream) -> std::io::Result<()> {
-    ws_send_text(s, "query workspaces")?;
+    ws_send_text(s, "query monitors")?;
     ws_send_text(s, "query tiling-direction")?;
     ws_send_text(s, "query binding-modes")?;
     ws_send_text(s, "query paused")
@@ -514,7 +516,60 @@ pub(crate) fn parse_workspaces(json: &str) -> Option<Vec<Workspace>> {
         }
         if !name.is_empty() {
             let label = display.unwrap_or_else(|| name.clone());
-            ws.push(Workspace { name, label, has_focus, is_displayed });
+            ws.push(Workspace { name, label, has_focus, is_displayed, mon_rect: None });
+        }
+    }
+    ws.sort_by(|a, b| match (a.name.parse::<i32>(), b.name.parse::<i32>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.name.cmp(&b.name),
+    });
+    Some(ws)
+}
+
+pub(crate) fn parse_monitors_workspaces(json: &str) -> Option<Vec<Workspace>> {
+    let arr = find_array_after(json, "\"monitors\":")?;
+    let mut ws = Vec::new();
+    for mon_obj in array_objects(arr) {
+        let (mut mx, mut my, mut mw, mut mh) = (None, None, None, None);
+        let mut children_raw: Option<&str> = None;
+        for (k, v) in top_level_fields(mon_obj) {
+            match k.as_str() {
+                "x" => mx = v.trim().parse::<i32>().ok(),
+                "y" => my = v.trim().parse::<i32>().ok(),
+                "width" => mw = v.trim().parse::<i32>().ok(),
+                "height" => mh = v.trim().parse::<i32>().ok(),
+                "children" => children_raw = Some(v),
+                _ => {}
+            }
+        }
+        let mon_rect = match (mx, my, mw, mh) {
+            (Some(x), Some(y), Some(w), Some(h)) => Some([x, y, x + w, y + h]),
+            _ => None,
+        };
+        if let Some(carr) = children_raw {
+            for child in array_objects(carr) {
+                let mut typ = String::new();
+                let mut name = String::new();
+                let mut display: Option<String> = None;
+                let mut has_focus = false;
+                let mut is_displayed = false;
+                for (k, v) in top_level_fields(child) {
+                    match k.as_str() {
+                        "type" => typ = unquote_json(v).unwrap_or_default(),
+                        "name" => name = unquote_json(v).unwrap_or_default(),
+                        "displayName" => display = unquote_json(v).filter(|s| !s.trim().is_empty()),
+                        "hasFocus" => has_focus = v.trim() == "true",
+                        "isDisplayed" => is_displayed = v.trim() == "true",
+                        _ => {}
+                    }
+                }
+                if typ == "workspace" && !name.is_empty() {
+                    let label = display.unwrap_or_else(|| name.clone());
+                    ws.push(Workspace { name, label, has_focus, is_displayed, mon_rect });
+                }
+            }
         }
     }
     ws.sort_by(|a, b| match (a.name.parse::<i32>(), b.name.parse::<i32>()) {
@@ -552,7 +607,11 @@ fn apply_response(msg: &str) -> bool {
     let mut g = STATE.lock().unwrap();
     let prev = g.clone();
     g.connected = true;
-    if msg.contains("\"query workspaces\"") {
+    if msg.contains("\"query monitors\"") {
+        if let Some(ws) = parse_monitors_workspaces(msg) {
+            g.workspaces = ws;
+        }
+    } else if msg.contains("\"query workspaces\"") {
         if let Some(ws) = parse_workspaces(msg) {
             g.workspaces = ws;
         }
@@ -610,12 +669,29 @@ pub(crate) fn layout_strip(x0: i32, top: i32, bot: i32, st: &GlazeState) -> (i32
     (x - x0 + sc(6), items)
 }
 
+pub(crate) fn state_for_monitor(mon: [i32; 4]) -> GlazeState {
+    let mut st = state();
+    let mine: Vec<Workspace> = st.workspaces.iter().filter(|w| w.mon_rect == Some(mon)).cloned().collect();
+    if !mine.is_empty() {
+        st.workspaces = mine;
+    }
+    st
+}
+
 /// Total pixel width reserved on the left of the bar when GlazeWM is active (0 when disconnected/off).
 pub(crate) fn strip_width() -> i32 {
     if vert() || !active() {
         return 0;
     }
     let st = state();
+    layout_strip(0, 0, 1, &st).0
+}
+
+pub(crate) fn strip_width_for_monitor(mon: [i32; 4]) -> i32 {
+    if vert() || !active() {
+        return 0;
+    }
+    let st = state_for_monitor(mon);
     layout_strip(0, 0, 1, &st).0
 }
 
@@ -628,8 +704,22 @@ pub(crate) fn hit_strip(x0: i32, x: i32) -> Option<i32> {
     items.into_iter().find(|(_, r, _)| x >= r.left && x < r.right).map(|(k, _, _)| k)
 }
 
+pub(crate) fn hit_strip_for_monitor(x0: i32, x: i32, mon: [i32; 4]) -> Option<i32> {
+    if vert() || !active() {
+        return None;
+    }
+    let st = state_for_monitor(mon);
+    let (_, items) = layout_strip(x0, 0, 1, &st);
+    items.into_iter().find(|(_, r, _)| x >= r.left && x < r.right).map(|(k, _, _)| k)
+}
+
 pub(crate) fn point_in_strip(x0: i32, x: i32) -> bool {
     let w = strip_width();
+    w > 0 && x >= x0 && x < x0 + w
+}
+
+pub(crate) fn point_in_strip_for_monitor(x0: i32, x: i32, mon: [i32; 4]) -> bool {
+    let w = strip_width_for_monitor(mon);
     w > 0 && x >= x0 && x < x0 + w
 }
 
@@ -665,7 +755,19 @@ pub(crate) unsafe fn paint_strip(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32,
         return;
     }
     let st = state();
-    let (_, items) = layout_strip(x0, top, bot, &st);
+    paint_strip_state(dc, x0, top, bot, hot, &st, f_mono, f_mono_sm);
+}
+
+pub(crate) unsafe fn paint_strip_for_monitor(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32, mon: [i32; 4], f_mono: HFONT, f_mono_sm: HFONT) {
+    if vert() || !active() {
+        return;
+    }
+    let st = state_for_monitor(mon);
+    paint_strip_state(dc, x0, top, bot, hot, &st, f_mono, f_mono_sm);
+}
+
+unsafe fn paint_strip_state(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32, st: &GlazeState, f_mono: HFONT, f_mono_sm: HFONT) {
+    let (_, items) = layout_strip(x0, top, bot, st);
     let p = pal();
     let rad = sc(10); // diameter = 10 px (5 px corner radius), matched pixel-for-pixel by fill() and stroke()
     let mid = (top + bot) / 2;
@@ -721,19 +823,27 @@ pub(crate) unsafe fn paint_strip(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32,
 }
 
 pub(crate) fn on_click(key: i32) -> bool {
+    on_click_state(key, &state())
+}
+
+pub(crate) fn on_click_for_monitor(key: i32, mon: [i32; 4]) -> bool {
+    on_click_state(key, &state_for_monitor(mon))
+}
+
+fn on_click_state(key: i32, st: &GlazeState) -> bool {
     if key == GLAZE_DIR {
         toggle_tiling_direction();
         return true;
     }
     if key == GLAZE_PAUSE {
-        if state().paused {
+        if st.paused {
             toggle_pause();
         }
         return true;
     }
     if (GLAZE_WS0 - 32..=GLAZE_WS0).contains(&key) {
         let idx = (GLAZE_WS0 - key) as usize;
-        if let Some(ws) = state().workspaces.get(idx) {
+        if let Some(ws) = st.workspaces.get(idx) {
             focus_workspace(&ws.name);
         }
         return true;
@@ -791,5 +901,36 @@ mod tests {
         assert_eq!(parse_binding_mode(empty), Some(String::new()));
         let active = r#"{"data":{"bindingModes":[{"name":"resize","displayName":"Resize"}]}}"#;
         assert_eq!(parse_binding_mode(active), Some("Resize".to_string()));
+    }
+
+    #[test]
+    fn parses_glazewm_v3_monitors_with_per_monitor_workspaces() {
+        let sample = r#"{
+            "messageType":"client_response",
+            "clientMessage":"query monitors",
+            "data":{
+                "monitors":[
+                    {
+                        "x":-1366,"y":44,"width":1366,"height":768,
+                        "children":[
+                            {"type":"workspace","name":"1","displayName":null,"hasFocus":false,"isDisplayed":true}
+                        ]
+                    },
+                    {
+                        "x":0,"y":0,"width":1920,"height":1080,
+                        "children":[
+                            {"type":"workspace","name":"2","displayName":null,"hasFocus":true,"isDisplayed":true},
+                            {"type":"workspace","name":"3","displayName":null,"hasFocus":false,"isDisplayed":false}
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let ws = parse_monitors_workspaces(sample).expect("monitors workspaces");
+        assert_eq!(ws.len(), 3);
+        assert_eq!(ws[0].mon_rect, Some([-1366, 44, 0, 812]));
+        assert_eq!(ws[1].mon_rect, Some([0, 0, 1920, 1080]));
+        assert_eq!(ws[2].mon_rect, Some([0, 0, 1920, 1080]));
+        assert!(ws[1].has_focus && !ws[0].has_focus);
     }
 }

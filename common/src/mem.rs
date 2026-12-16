@@ -102,6 +102,20 @@ pub fn auto_on() -> bool {
     auto_file().is_some_and(|f| f.is_file())
 }
 
+pub fn set_auto(on: bool) -> bool {
+    if let Some(f) = auto_file() {
+        if on {
+            if let Some(p) = f.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let _ = std::fs::write(&f, "1");
+        } else {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    auto_on() == on
+}
+
 /// Endless loop for a resident elevated program (topbar): every 10 s, while the switch file exists, purges when `should_purge`,
 /// at most once a minute.
 pub fn auto_loop() {

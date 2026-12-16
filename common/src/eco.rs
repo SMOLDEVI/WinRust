@@ -17,6 +17,7 @@ const TICK: Duration = Duration::from_secs(5);
 const KEEP: &[&str] = &[
     "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "dwm.exe",
     "audiodg.exe", "fontdrvhost.exe", "svchost.exe", "msmpeng.exe", "topbar.exe", "reshell.exe", "rs-shell.exe", "task manager.exe",
+    "glazewm.exe", "glazewm-watcher.exe", "audio_tray.exe", "rs-launcher.exe", "rs.exe", "arke.exe", "arke-indexd.exe", "radial-menu-native.exe", "rust-rec.exe",
     "discord.exe", "obs64.exe", "obs32.exe", "streamlabs obs.exe", "teamspeak.exe", "ts3client_win64.exe", "mumble.exe",
 ];
 
@@ -146,6 +147,7 @@ mod tests {
         assert!(hog(30_000_000), "3 s of CPU in a 5 s tick");
         assert!(!hog(20_000_000), "2 s of 5: under half a core");
         assert!(exempt("game.exe", "game.exe") && exempt("audiodg.exe", "game.exe") && exempt("discord.exe", ""));
+        assert!(exempt("glazewm.exe", "game.exe") && exempt("audio_tray.exe", "game.exe") && exempt("arke.exe", "game.exe"));
         assert!(!exempt("chrome.exe", "game.exe"));
         assert!(KEEP.iter().all(|k| k.to_lowercase() == *k), "names are compared in lower case");
     }

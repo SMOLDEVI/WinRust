@@ -242,8 +242,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart, NoGlazeWm, GlazeMinimal, NoDate, NoBatPct }
-pub(crate) const OPTS: [(Opt, &str); 33] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart, NoGlazeWm, GlazeMinimal, NoDate, NoBatPct, BatteryEco, HideWslApps, DedupeApps }
+pub(crate) const OPTS: [(Opt, &str); 36] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -277,6 +277,9 @@ pub(crate) const OPTS: [(Opt, &str); 33] = [
     (Opt::GlazeMinimal, "topbar-glaze-minimal.txt"), // 1: hide taskbar window buttons while GlazeWM is connected (Zebar/Waybar mode)
     (Opt::NoDate, "topbar-no-date.txt"), // 1: compact single-line clock without date
     (Opt::NoBatPct, "topbar-no-bat-pct.txt"), // 1: show only battery icon without percentage text
+    (Opt::BatteryEco, "topbar-battery-eco.txt"), // 1: drop DWM Acrylic while on battery
+    (Opt::HideWslApps, "topbar-hide-wsl.txt"), // 1: hide WSL (Ubuntu...) apps in Launchpad
+    (Opt::DedupeApps, "topbar-dedupe-apps.txt"), // 1: hide duplicate-name shortcuts in Launchpad
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2066,7 +2069,12 @@ fn refresh_status() {
     unsafe {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
+        let was_eco = on_battery_eco();
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
+        if was_eco != on_battery_eco() && BAR.load(Relaxed) != 0 {
+            relook(false);
+            island::update();
+        }
         read_volume();
         let up = !find_other("Shell_TrayWnd").is_null();
         // asked again only for a new shell window: it walks the process list
@@ -2623,6 +2631,8 @@ unsafe fn bar_step(hwnd: HWND) {
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        refresh_status(); // the hidden bar polled lazily: fresh state the moment it comes back
+        refresh_lang();
     }
     let (px, py) = bar_pos();
     // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
@@ -3217,6 +3227,9 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() { return; }
             island::wake(); // back on top of the newly active app at once
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
+            if IsWindowVisible(bar) != 0 {
+                refresh_lang();
+            }
             true
         }
         0x8001 => known(),                                                   // destroyed: it can no longer be asked anything, but it may be one of ours
@@ -3399,7 +3412,15 @@ pub(crate) fn acrylic_opt() -> bool {
 
 /// True when the taskbar itself should composite with DWM Acrylic (opt-in Acrylic + opacity < 100%).
 pub(crate) fn bar_uses_acrylic() -> bool {
-    acrylic_opt() && bar_alpha() < 255
+    acrylic_opt() && bar_alpha() < 255 && !on_battery_eco()
+}
+
+/// Battery Eco: on battery power the GPU blur is dropped for a flat tint (A8-class APUs save real watts).
+pub(crate) fn on_battery_eco() -> bool {
+    opt(Opt::BatteryEco) != 0 && {
+        let (pct, ac) = BAT.get();
+        pct >= 0 && !ac
+    }
 }
 
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
@@ -3723,6 +3744,7 @@ unsafe fn paint(hwnd: HWND) {
         break 'horiz;
     }
     let l = layout(cr.right);
+    SetPropW(hwnd, wide("WinRustTrayLeft").as_ptr(), l.apps.0 as isize as HANDLE); // audio_tray docks left of ^ to the pixel
     let fg = GetForegroundWindow();
     let compact = compact_bar();
     let pad_y = if compact { sc(2) } else { sc(4) };
@@ -5096,7 +5118,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             refresh_lang();
         }
-        WM_TIMER if wp == LANG_TIMER => refresh_lang(),
+        WM_TIMER if wp == LANG_TIMER => {
+            if IsWindowVisible(hwnd) != 0 {
+                refresh_lang();
+            }
+        }
         LANG_READY => lang_ready(hwnd),
         WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
         WM_TIMER if wp == 4 => {
@@ -5156,6 +5182,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            // slid away (auto-hide): poll wifi/battery/audio only every 5 s; everything refreshes when it slides back
+            if IsWindowVisible(hwnd) == 0 && !fly::any_open() && TICK.get() % 5 != 0 {
+                TICK.set(TICK.get() + 1);
+                rem::check();
+                fs_update(hwnd);
+                keep_in_place(hwnd);
+                return 0;
+            }
             refresh_status();
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window.
@@ -5441,7 +5475,7 @@ fn main() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
-        SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
+        SetTimer(hwnd, LANG_TIMER, 350, None); // Shift can change IME mode without changing the layout or focus (was 80 ms: 12 wakeups/s)
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
         island::update(); // the Dynamic Island, when it is switched on
@@ -5709,6 +5743,24 @@ mod tests {
         assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_BAT_W + 6 + SYS_END);
         BAT.set((-1, false));
         opt_vals()[Opt::NoBatPct as usize].store(prev, Relaxed);
+    }
+
+    #[test]
+    fn battery_eco_drops_acrylic_only_on_battery() {
+        use super::*;
+        let v = opt_vals();
+        let (pe, pa) = (v[Opt::BatteryEco as usize].swap(1, Relaxed), v[Opt::Acrylic as usize].swap(1, Relaxed));
+        let prev_bat = BAT.get();
+        BAT.set((80, false));
+        assert!(on_battery_eco());
+        assert!(!bar_uses_acrylic());
+        BAT.set((80, true));
+        assert!(!on_battery_eco());
+        BAT.set((-1, false)); // desktop: no battery, never eco
+        assert!(!on_battery_eco());
+        BAT.set(prev_bat);
+        v[Opt::BatteryEco as usize].store(pe, Relaxed);
+        v[Opt::Acrylic as usize].store(pa, Relaxed);
     }
 
     #[test]

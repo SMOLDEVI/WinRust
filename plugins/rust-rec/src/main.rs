@@ -18,11 +18,12 @@ use std::{
 };
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSinkWriter, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+    IMFAttributes, IMFMediaType, IMFSinkWriter, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown,
-    MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::PCWSTR;
@@ -515,8 +516,21 @@ unsafe fn draw_cursor(mem_dc: HDC, rx: i32, ry: i32) {
     }
 }
 
-unsafe fn setup_sink_writer(path_w: &[u16], w: u32, h: u32) -> windows::core::Result<(IMFSinkWriter, u32)> {
-    let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(PCWSTR(path_w.as_ptr()), None, None)?;
+unsafe fn setup_sink_writer_with(path_w: &[u16], w: u32, h: u32, hw: bool) -> windows::core::Result<(IMFSinkWriter, u32)> {
+    let attrs: Option<IMFAttributes> = if hw {
+        let mut a = None;
+        if MFCreateAttributes(&mut a, 1).is_ok() {
+            if let Some(ref at) = a {
+                let _ = at.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
+            a
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(PCWSTR(path_w.as_ptr()), None, attrs.as_ref())?;
 
     let out_type: IMFMediaType = MFCreateMediaType()?;
     out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -542,6 +556,17 @@ unsafe fn setup_sink_writer(path_w: &[u16], w: u32, h: u32) -> windows::core::Re
 
     writer.BeginWriting()?;
     Ok((writer, stream_idx))
+}
+
+unsafe fn setup_sink_writer(path_w: &[u16], w: u32, h: u32) -> windows::core::Result<(IMFSinkWriter, u32)> {
+    match setup_sink_writer_with(path_w, w, h, true) {
+        Ok(res) => Ok(res),
+        Err(_) => {
+            let end = path_w.iter().position(|&c| c == 0).unwrap_or(path_w.len());
+            let _ = std::fs::remove_file(String::from_utf16_lossy(&path_w[..end]));
+            setup_sink_writer_with(path_w, w, h, false)
+        }
+    }
 }
 
 unsafe fn capture_mp4(

@@ -54,6 +54,7 @@ enum Hit {
     None,
     Search,
     ClearSearch,
+    OpenRsSearch,
     Tab(Tab),
     App(usize),
     Page(usize),
@@ -69,6 +70,7 @@ struct Layout {
     w: i32,
     search: RECT,
     clear: RECT,
+    rs_keycaps: RECT,
     tabs: [(Tab, RECT); 3],
     cols: usize,
     rows: usize,
@@ -168,6 +170,7 @@ static RECENT_LOADING: AtomicBool = AtomicBool::new(false);
 static FULL_HW: AtomicIsize = AtomicIsize::new(0);
 static FULL_OPEN: AtomicBool = AtomicBool::new(false);
 static OPENED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct FullIconQueue {
     fifo: VecDeque<(Vec<u16>, i32)>,
@@ -192,7 +195,9 @@ struct State {
     apps: Vec<FullApp>,
     filtered: Vec<usize>,
     recent: Vec<RecentItem>,
-    icons: HashMap<Vec<u16>, Option<CachedIcon>>,
+    hidden: HashSet<String>,
+    icons: HashMap<Vec<u16>, (Option<CachedIcon>, u64)>,
+    icon_tick: u64,
     canvas: Canvas,
     backdrop_key: u64,
 }
@@ -213,7 +218,9 @@ impl Default for State {
             apps: Vec::new(),
             filtered: Vec::new(),
             recent: Vec::new(),
+            hidden: HashSet::new(),
             icons: HashMap::new(),
+            icon_tick: 0,
             canvas: Canvas::default(),
             backdrop_key: 0,
         }
@@ -698,20 +705,87 @@ fn match_score(app: &FullApp, q: &str) -> Option<u8> {
     }
 }
 
-fn refilter(s: &mut State) {
-    let q = s.query.trim().to_lowercase();
+fn hidden_apps_file() -> PathBuf {
+    appdata_file("topbar-hidden-apps.txt")
+}
+
+fn load_hidden_apps() -> HashSet<String> {
+    std::fs::read_to_string(hidden_apps_file())
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn save_hidden_apps(hidden: &HashSet<String>) {
+    let mut lines: Vec<&str> = hidden.iter().map(String::as_str).collect();
+    lines.sort_unstable();
+    let _ = std::fs::write(hidden_apps_file(), lines.join("\n"));
+}
+
+fn is_wsl_app(name: &str, path_str: &str) -> bool {
+    let nl = name.to_lowercase();
+    let pl = path_str.to_lowercase();
+    nl.ends_with("(ubuntu)")
+        || nl.ends_with("(debian)")
+        || nl.ends_with("(kali)")
+        || nl.ends_with("(arch)")
+        || nl.ends_with("(fedora)")
+        || nl.ends_with("(wsl)")
+        || nl.contains("(ubuntu")
+        || pl.contains("\\wslg\\")
+        || pl.contains("\\ubuntu\\")
+}
+
+fn filter_app_indices(
+    apps: &[FullApp],
+    hidden: &HashSet<String>,
+    tab: Tab,
+    query: &str,
+    hide_wsl: bool,
+    dedupe: bool,
+) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
     let mut scored: Vec<(u8, bool, usize)> = Vec::new();
-    for (i, a) in s.apps.iter().enumerate() {
+    for (i, a) in apps.iter().enumerate() {
+        if hidden.contains(&a.path_str.to_lowercase()) {
+            continue;
+        }
+        if hide_wsl && is_wsl_app(&a.name, &a.path_str) {
+            continue;
+        }
         let pinned = fly::start_pinned(&a.path_str);
-        if s.tab == Tab::Pinned && q.is_empty() && !pinned {
+        if tab == Tab::Pinned && q.is_empty() && !pinned {
             continue;
         }
         if let Some(sc_rank) = match_score(a, &q) {
             scored.push((sc_rank, !pinned, i));
         }
     }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(s.apps[a.2].lower.cmp(&s.apps[b.2].lower)));
-    s.filtered = scored.into_iter().map(|x| x.2).collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(apps[a.2].lower.cmp(&apps[b.2].lower)));
+    if !dedupe {
+        return scored.into_iter().map(|x| x.2).collect();
+    }
+    let mut seen_names = HashSet::new();
+    let mut out = Vec::with_capacity(scored.len());
+    for (_, _, idx) in scored {
+        if seen_names.insert(apps[idx].lower.clone()) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn refilter(s: &mut State) {
+    s.filtered = filter_app_indices(
+        &s.apps,
+        &s.hidden,
+        s.tab,
+        &s.query,
+        opt(Opt::HideWslApps) != 0,
+        opt(Opt::DedupeApps) != 0,
+    );
     s.page = 0;
     s.sel = 0;
     s.zoom.clear();
@@ -725,6 +799,8 @@ unsafe fn drain_full_icons() {
     }
     ST.with_borrow_mut(|s| {
         for (path, raw) in ready {
+            s.icon_tick = s.icon_tick.wrapping_add(1);
+            let stamp = s.icon_tick;
             let cached = raw.and_then(|r| {
                 let mut gp: *mut GpBitmap = null_mut();
                 let st = GdipCreateBitmapFromScan0(
@@ -741,7 +817,40 @@ unsafe fn drain_full_icons() {
                     None
                 }
             });
-            s.icons.insert(path, cached);
+            s.icons.insert(path, (cached, stamp));
+        }
+        const MAX_ICON_CACHE: usize = 64;
+        if s.icons.len() > MAX_ICON_CACHE {
+            let mut cr: RECT = zeroed();
+            if !s.hwnd.is_null() {
+                GetClientRect(s.hwnd, &mut cr);
+            }
+            let per_page = if cr.right > 0 && cr.bottom > 0 {
+                let l = compute_layout(cr.right, cr.bottom, s.tab, !s.query.trim().is_empty(), s.recent.len());
+                (l.cols * l.rows).max(1)
+            } else {
+                24
+            };
+            let start = s.page * per_page;
+            let end = (start + per_page).min(s.filtered.len());
+            let mut visible = HashSet::with_capacity(per_page);
+            for &idx in &s.filtered[start..end] {
+                if let Some(a) = s.apps.get(idx) {
+                    visible.insert(a.path.clone());
+                }
+            }
+            while s.icons.len() > MAX_ICON_CACHE {
+                let victim = s
+                    .icons
+                    .iter()
+                    .filter(|(k, _)| !visible.contains(*k))
+                    .min_by_key(|(_, (_, stamp))| *stamp)
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(k) => { s.icons.remove(&k); }
+                    None => break,
+                }
+            }
         }
     });
 }
@@ -759,6 +868,7 @@ fn open_now() {
         // Zero blocking I/O: read already-warmed caches immediately; trigger background refresh if stale.
         let apps = fly::snapshot_apps();
         let recent = RECENT_CACHE.lock().unwrap().clone();
+        let hidden = load_hidden_apps();
         warm_recent();
         drain_full_icons();
 
@@ -774,6 +884,7 @@ fn open_now() {
             s.confirm_power = -1;
             s.apps = apps;
             s.recent = recent;
+            s.hidden = hidden;
             refilter(s);
         });
 
@@ -798,6 +909,8 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
     let sx = (w - sw) / 2;
     let search = RECT { left: sx, top: top_pad, right: sx + sw, bottom: top_pad + sh };
     let clear = RECT { left: search.right - sc(54), top: search.top + sc(8), right: search.right - sc(8), bottom: search.bottom - sc(8) };
+    let ky0 = (search.top + search.bottom) / 2 - sc(14);
+    let rs_keycaps = RECT { left: search.right - sc(135), top: ky0 - sc(2), right: search.right - sc(16), bottom: ky0 + sc(30) };
 
     // Filter tab pills under search
     let tab_y = search.bottom + sc(24);
@@ -895,6 +1008,7 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         w,
         search,
         clear,
+        rs_keycaps,
         tabs,
         cols,
         rows,
@@ -945,7 +1059,7 @@ fn hit_rect(l: &Layout, page: usize, hit: Hit) -> Option<RECT> {
     let expand = |r: RECT| RECT { left: r.left - pad, top: r.top - pad, right: r.right + pad, bottom: r.bottom + pad };
     match hit {
         Hit::None => None,
-        Hit::Search | Hit::ClearSearch => Some(expand(l.search)),
+        Hit::Search | Hit::ClearSearch | Hit::OpenRsSearch => Some(expand(l.search)),
         Hit::Tab(t) => l.tabs.iter().find(|(k, _)| *k == t).map(|(_, r)| expand(*r)),
         Hit::App(i) => app_cell_dirty_rect(l, page, i),
         Hit::Page(_) => Some(RECT { left: l.grid_x, top: l.dots_y - sc(8), right: l.grid_x + l.cols as i32 * l.cell_w, bottom: l.dots_y + sc(24) }),
@@ -959,6 +1073,9 @@ fn hit_test(l: &Layout, s: &State, x: i32, y: i32) -> Hit {
     let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     if !s.query.is_empty() && inside(l.clear) {
         return Hit::ClearSearch;
+    }
+    if s.query.is_empty() && inside(l.rs_keycaps) {
+        return Hit::OpenRsSearch;
     }
     if inside(l.search) {
         return Hit::Search;
@@ -1139,7 +1256,7 @@ unsafe fn paint(hw: HWND) {
     let f_glyph = mk(&gf, 21, 400);
     let of = SelectObject(dc, f_ui);
 
-    ST.with_borrow(|s| {
+    ST.with_borrow_mut(|s| {
         let searching = !s.query.trim().is_empty();
         let l = compute_layout(w, h, s.tab, searching, s.recent.len());
 
@@ -1172,11 +1289,12 @@ unsafe fn paint(hw: HWND) {
                 let ky1 = ky0 + sc(28);
                 let k_space = RECT { left: l.search.right - sc(82), top: ky0, right: l.search.right - sc(18), bottom: ky1 };
                 let k_alt = RECT { left: k_space.left - sc(46), top: ky0, right: k_space.left - sc(7), bottom: ky1 };
+                let k_hot = s.hover == Hit::OpenRsSearch;
                 SelectObject(dc, f_key);
                 for (kr, kl) in [(k_alt, "Alt"), (k_space, "Space")] {
-                    fill(dc, kr, mix(p.bg, p.text, 0.08), sc(10));
-                    stroke(dc, kr, mix(p.bg, p.text, 0.16), sc(10));
-                    text(dc, kl, kr, p.dim, DT_CENTER);
+                    fill(dc, kr, if k_hot { mix(p.bg, p.accent, 0.24) } else { mix(p.bg, p.text, 0.08) }, sc(10));
+                    stroke(dc, kr, if k_hot { mix(p.bg, p.accent, 0.55) } else { mix(p.bg, p.text, 0.16) }, sc(10));
+                    text(dc, kl, kr, if k_hot { p.text } else { p.dim }, DT_CENTER);
                 }
             } else {
                 let shown = format!("{}|", s.query);
@@ -1214,7 +1332,7 @@ unsafe fn paint(hw: HWND) {
 
         // 3. Borderless 78 px app grid with high-quality GDI+ bicubic zoom (78 -> 92 px, zero background boxes)
         let base_icon = sc(78) as f32;
-        let req_icon = sc(128).clamp(128, 256);
+        let req_icon = sc(96).clamp(96, 128);
         if s.tab != Tab::Recent || searching {
             let per_page = l.cols * l.rows;
             let start = s.page * per_page;
@@ -1277,9 +1395,17 @@ unsafe fn paint(hw: HWND) {
                         stroke(dc, ring, mix(p.bg, p.accent, 0.55), sc(32));
                     }
 
-                    match s.icons.get(&app.path) {
-                        Some(Some(cached)) => draw_gp_icon(gp_g, cached.gp, ix_f, iy_f, icon_sz),
-                        Some(None) => draw_app_placeholder(dc, ix, iy, isz, &app.name, p.bg, p.accent, p.text, f_bold),
+                    s.icon_tick = s.icon_tick.wrapping_add(1);
+                    let stamp = s.icon_tick;
+                    match s.icons.get_mut(&app.path) {
+                        Some((Some(cached), t)) => {
+                            *t = stamp;
+                            draw_gp_icon(gp_g, cached.gp, ix_f, iy_f, icon_sz);
+                        }
+                        Some((None, t)) => {
+                            *t = stamp;
+                            draw_app_placeholder(dc, ix, iy, isz, &app.name, p.bg, p.accent, p.text, f_bold);
+                        }
                         None => {
                             draw_app_placeholder(dc, ix, iy, isz, &app.name, p.bg, p.accent, p.text, f_bold);
                             enqueue_full_icon(app.path.clone(), req_icon);
@@ -1474,6 +1600,18 @@ unsafe fn activate_hit(hw: HWND, hit: Hit) {
             });
             InvalidateRect(hw, null(), 0);
         }
+        Hit::OpenRsSearch => {
+            close();
+            let rs_win = FindWindowW(wide("rs_launcher").as_ptr(), null());
+            if !rs_win.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(rs_win, &mut pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(rs_win, WM_HOTKEY, 1, 0);
+            } else {
+                let _ = winrust_common::launch::program(r"C:\Program Files\rs-search\rs-launcher.exe");
+            }
+        }
         Hit::Tab(t) => {
             ST.with_borrow_mut(|s| {
                 s.tab = t;
@@ -1586,8 +1724,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_ACTIVATE => {
-            // Ignore transient WA_INACTIVE fired during the first 200 ms of ShowWindow/force_fg/Win-key release
-            if (wp & 0xFFFF) == 0 && is_open() && now_ms().saturating_sub(OPENED_AT.load(Relaxed)) >= 200 {
+            // Ignore transient WA_INACTIVE fired during the first 200 ms of ShowWindow/force_fg/Win-key release or while context menu is open
+            if (wp & 0xFFFF) == 0 && !MENU_OPEN.load(Relaxed) && is_open() && now_ms().saturating_sub(OPENED_AT.load(Relaxed)) >= 200 {
                 fly::record_start_deact();
                 close();
             }
@@ -1646,17 +1784,61 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let mut cr: RECT = zeroed();
             GetClientRect(hw, &mut cr);
-            let app_path = ST.with_borrow(|s| {
+            let (app_path, hidden_count) = ST.with_borrow(|s| {
                 let l = compute_layout(cr.right, cr.bottom, s.tab, !s.query.trim().is_empty(), s.recent.len());
-                match hit_test(&l, s, x, y) {
+                let p = match hit_test(&l, s, x, y) {
                     Hit::App(idx) => s.filtered.get(idx).and_then(|&ai| s.apps.get(ai)).map(|a| a.path_str.clone()),
                     _ => None,
-                }
+                };
+                (p, s.hidden.len())
             });
             if let Some(p) = app_path {
-                fly::start_toggle(&p);
-                ST.with_borrow_mut(|s| refilter(s));
-                InvalidateRect(hw, null(), 0);
+                let hmenu = CreatePopupMenu();
+                if !hmenu.is_null() {
+                    let pin_lbl = if fly::start_pinned(&p) {
+                        t!("Открепить", "Unpin")
+                    } else {
+                        t!("Закрепить", "Pin")
+                    };
+                    let hide_lbl = t!("Скрыть из Launchpad", "Hide from Launchpad");
+                    AppendMenuW(hmenu, MF_STRING, 1, wide(pin_lbl).as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, 2, wide(hide_lbl).as_ptr());
+                    if hidden_count > 0 {
+                        let show_lbl = tf!("Показать скрытые ({hidden_count})", "Show hidden ({hidden_count})");
+                        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                        AppendMenuW(hmenu, MF_STRING, 3, wide(&show_lbl).as_ptr());
+                    }
+                    let mut pt = POINT { x, y };
+                    ClientToScreen(hw, &mut pt);
+                    MENU_OPEN.store(true, Relaxed);
+                    let cmd = TrackPopupMenu(hmenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
+                    MENU_OPEN.store(false, Relaxed);
+                    DestroyMenu(hmenu);
+                    match cmd {
+                        1 => {
+                            fly::start_toggle(&p);
+                            ST.with_borrow_mut(|s| refilter(s));
+                            InvalidateRect(hw, null(), 0);
+                        }
+                        2 => {
+                            ST.with_borrow_mut(|s| {
+                                s.hidden.insert(p.to_lowercase());
+                                save_hidden_apps(&s.hidden);
+                                refilter(s);
+                            });
+                            InvalidateRect(hw, null(), 0);
+                        }
+                        3 => {
+                            ST.with_borrow_mut(|s| {
+                                s.hidden.clear();
+                                save_hidden_apps(&s.hidden);
+                                refilter(s);
+                            });
+                            InvalidateRect(hw, null(), 0);
+                        }
+                        _ => {}
+                    }
+                }
             }
             0
         }
@@ -1832,5 +2014,30 @@ mod tests {
         strip_shell_frame_and_crop(&mut px, &mut w, &mut h);
         assert_eq!((w, h), (128, 128));
         assert_eq!(px[0], 0xFFDD_0022);
+    }
+
+    #[test]
+    fn detects_wsl_and_deduplicates_hidden_apps() {
+        assert!(is_wsl_app("Alacritty (Ubuntu)", r"C:\Apps\alacritty.lnk"));
+        assert!(is_wsl_app("Gedit", r"C:\ProgramData\Microsoft\Windows\Start Menu\wslg\gedit.lnk"));
+        assert!(!is_wsl_app("Brave", r"C:\ProgramData\Brave.lnk"));
+
+        let mk = |name: &str, path: &str| FullApp {
+            name: name.into(),
+            lower: name.to_lowercase(),
+            initials: String::new(),
+            path: Vec::new(),
+            path_str: path.into(),
+        };
+        let apps = vec![
+            mk("1C Предприятие", r"C:\1c_a.lnk"),
+            mk("1C Предприятие", r"C:\1c_b.lnk"),
+            mk("2048 (Ubuntu)", r"C:\2048.lnk"),
+            mk("Brave", r"C:\brave.lnk"),
+        ];
+        let mut hidden = HashSet::new();
+        hidden.insert(r"c:\brave.lnk".into());
+        let res = filter_app_indices(&apps, &hidden, Tab::All, "", true, true);
+        assert_eq!(res, vec![0]); // deduped 1C to 1, filtered Ubuntu WSL and hidden Brave
     }
 }

@@ -210,6 +210,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 relook(false);
                 island::update();
             }));
+            v.push(toggle(t!("Отключать Acrylic при работе от батареи", "Disable Acrylic on battery", ja: "バッテリー動作時に Acrylic をオフ", pt: "Desativar Acrylic na bateria", zh: "使用电池时禁用 Acrylic", es: "Desactivar Acrylic con batería", de: "Acrylic im Akkubetrieb deaktivieren", fr: "Désactiver Acrylic sur batterie", tr: "Pilde Acrylic'i devre dışı bırak", tw: "使用電池時停用 Acrylic", ko: "배터리 사용 시 Acrylic 끄기"), opt(Opt::BatteryEco) != 0, || {
+                flip(Opt::BatteryEco);
+                relook(false);
+                island::update();
+            }));
             v.push(toggle(t!("Прозрачный фон превью окон", "Transparent preview background", ja: "プレビューの背景を透過", pt: "Fundo transparente nas prévias", zh: "透明预览背景"), opt(Opt::PreviewGlass) != 0, || flip(Opt::PreviewGlass)));
             v
         }
@@ -349,6 +354,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::FullStart);
                     fly::close();
                 }),
+                toggle(t!("Скрывать WSL-приложения (Ubuntu) в Launchpad", "Hide WSL apps (Ubuntu) in Launchpad", ja: "Launchpad で WSL アプリ (Ubuntu) を隠す", pt: "Ocultar apps WSL (Ubuntu) no Launchpad", zh: "在 Launchpad 中隐藏 WSL 应用 (Ubuntu)"), crate::opt(Opt::HideWslApps) != 0, || flip(Opt::HideWslApps)),
+                toggle(t!("Скрывать дубликаты ярлыков в Launchpad", "Hide duplicate shortcuts in Launchpad", ja: "Launchpad で重複ショートカットを隠す", pt: "Ocultar atalhos duplicados no Launchpad", zh: "在 Launchpad 中隐藏重复快捷方式"), crate::opt(Opt::DedupeApps) != 0, || flip(Opt::DedupeApps)),
                 head(t!("GlazeWM (тайловый менеджер)", "GlazeWM (tiling WM)", ja: "GlazeWM (タイリング WM)", pt: "GlazeWM (gerenciador tiling)", zh: "GlazeWM（平铺窗口管理器）", es: "GlazeWM (gestor tiling)", de: "GlazeWM (Tiling-WM)", fr: "GlazeWM (gestionnaire tiling)", tr: "GlazeWM (döşemeli pencere yöneticisi)", tw: "GlazeWM（平鋪視窗管理員）", ko: "GlazeWM (타일링 WM)")),
                 toggle(t!("Воркспейсы GlazeWM на панели (авто)", "GlazeWM workspaces on the bar (auto)", ja: "バーに GlazeWM ワークスペースを表示", pt: "Workspaces do GlazeWM na barra (auto)", zh: "在任务栏显示 GlazeWM 工作区（自动）", es: "Espacios de trabajo de GlazeWM (auto)", de: "GlazeWM-Arbeitsbereiche auf der Leiste", fr: "Espaces de travail GlazeWM (auto)", tr: "Çubukta GlazeWM çalışma alanları", tw: "在工作列顯示 GlazeWM 工作區（自動）", ko: "작업 표시줄에 GlazeWM 작업 공간 표시"), crate::opt(Opt::NoGlazeWm) == 0, tb(|| flip(Opt::NoGlazeWm))),
                 toggle(t!("Режим Zebar/Waybar (скрыть кнопки окон при GlazeWM)", "Zebar/Waybar mode (hide window buttons with GlazeWM)", ja: "Zebar/Waybar モード（ウィンドウボタンを隠す）", pt: "Modo Zebar/Waybar (ocultar botões de janela)", zh: "Zebar/Waybar 模式（GlazeWM 运行时隐藏窗口按钮）", es: "Modo Zebar/Waybar (ocultar botones de ventana)", de: "Zebar/Waybar-Modus (Fensterknöpfe ausblenden)", fr: "Mode Zebar/Waybar (masquer les boutons de fenêtre)", tr: "Zebar/Waybar modu (pencere düğmelerini gizle)", tw: "Zebar/Waybar 模式（隱藏視窗按鈕）", ko: "Zebar/Waybar 모드 (창 단추 숨기기)"), crate::opt(Opt::GlazeMinimal) != 0, tb(|| flip(Opt::GlazeMinimal))),
@@ -411,6 +418,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             toggle(t!("Alt+Tab: выбор окна мышью при наведении", "Alt+Tab: hovering picks a window", ja: "Alt+Tab: ポインターを重ねて選択", pt: "Alt+Tab: passar o mouse seleciona", zh: "Alt+Tab：鼠标悬停即选中", es: "Alt+Tab: pasar el ratón elige una ventana", de: "Alt+Tab: Zeigen wählt ein Fenster aus", fr: "Alt+Tab : survolez pour sélectionner une fenêtre", tr: "Alt+Tab: üzerine gelince pencereyi seç", tw: "Alt+Tab：滑鼠懸停即選取視窗", ko: "Alt+Tab에서 마우스를 올려 창 선택"), crate::opt(Opt::NoAltHover) == 0, || flip(Opt::NoAltHover)),
             head(t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", tr: "Bildirimler", tw: "通知", ko: "알림")),
             toggle(t!("Всплывают у часов (без Проводника)", "Pop up by the clock (without Explorer)", ja: "時計のそばに表示 (エクスプローラーなし)", pt: "Aparecem perto do relógio (sem o Explorer)", zh: "在时钟旁弹出（无资源管理器时）", es: "Aparecen junto al reloj (sin el Explorador)", de: "Erscheinen an der Uhr (ohne Explorer)", fr: "Afficher près de l’horloge (sans l’Explorateur)", tr: "Saatin yanında bildirim aç (Explorer olmadan)", tw: "在時鐘旁彈出（無檔案總管時）", ko: "Explorer 없이 시계 옆에 알림 표시"), crate::opt(Opt::NoToasts) == 0, || flip(Opt::NoToasts)),
+            head(t!("Производительность", "Performance", ja: "パフォーマンス", pt: "Desempenho", zh: "性能", es: "Rendimiento", de: "Leistung", fr: "Performances", tr: "Performans", tw: "效能", ko: "성능")),
+            toggle(t!("Авто-очистка Standby-кэша ОЗУ (ISLC)", "Auto-purge RAM standby cache (ISLC)", ja: "RAM スタンバイ キャッシュの自動クリア (ISLC)", pt: "Limpar cache Standby da RAM (ISLC)", zh: "自动清理内存备用缓存 (ISLC)"), winrust_common::mem::auto_on(), || {
+                let _ = winrust_common::mem::set_auto(!winrust_common::mem::auto_on());
+            }).hint(t!("< 5% свободно и кэш > 1 ГБ", "< 5% free & > 1 GB standby")),
         ],
         5 => {
             let shapes = [(0u32, t!("Остров (парит)", "Island (floating)", ja: "アイランド (浮遊)", pt: "Ilha (flutuante)", zh: "岛（悬浮）").to_string()), (1, t!("Вырез (у края)", "Notch (on the edge)", ja: "ノッチ (端に接する)", pt: "Entalhe (na borda)", zh: "刘海（贴边）").to_string())];

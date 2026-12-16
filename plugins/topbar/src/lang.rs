@@ -273,10 +273,15 @@ pub(crate) unsafe fn stop() {
 }
 
 pub(crate) unsafe fn refresh_lang() {
+    let target = lang_target();
+    let layout = GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut()));
+    if LANG_SOURCE.get() == Some((target as isize, layout as isize)) && (layout as usize & 0x3ff) != LANG_CHINESE as usize {
+        return; // same foreground window & layout (RU/EN/etc.): skip waking worker and reading registry
+    }
     if LANG_BUSY.swap(true, Relaxed) {
         return;
     }
-    if LANG_WORK.lock().unwrap().as_ref().is_none_or(|tx| tx.send(lang_target() as isize).is_err()) {
+    if LANG_WORK.lock().unwrap().as_ref().is_none_or(|tx| tx.send(target as isize).is_err()) {
         LANG_BUSY.store(false, Relaxed);
     }
 }

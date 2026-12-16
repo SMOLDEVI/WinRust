@@ -159,6 +159,7 @@ pub(crate) unsafe fn restore_work_areas() {
 }
 
 /// (left of the first button, button width) for `n` buttons on a bar `w` wide with `side` kept free at both ends.
+#[cfg_attr(not(test), allow(dead_code))]
 fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) {
     let n = n.max(1);
     let room = w - 2 * side;
@@ -171,7 +172,7 @@ fn clock_w() -> i32 {
     sc(96)
 }
 
-const CHEV: i32 = -20; // chooses the tray icons of this monitor
+const CHEV: i32 = -25; // chooses the tray icons of this monitor (avoid glaze::GLAZE_DIR = -20)
 const TRAY_W: i32 = 28; // one tray cell, logical px
 
 /// topbar-tray-monitors.txt: one "left,top<TAB>icon key" line per icon kept on a monitor.
@@ -267,16 +268,24 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     })
 }
 
-unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
+unsafe fn geometry(width: i32, n: i32, glaze_w: i32) -> (i32, i32, i32) {
     let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w() + tray, i18n::style::align_left());
+    let right_side = clock_w() + tray;
+    let left_min = if glaze_w > 0 { sc(8) + glaze_w + sc(4) } else { sc(4) };
+    let n = n.max(1);
+    let gap = sc(4);
+    let room = (width - left_min.max(right_side) - right_side).max(1);
+    let bw = ((room + gap) / n - gap).clamp(sc(44) / 3, sc(44));
+    let used = n * (bw + gap) - gap;
+    let x0 = if i18n::style::align_left() { left_min } else { ((width - used) / 2).max(left_min) };
     (x0, bw, n)
 }
 
-unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
+unsafe fn slots(width: i32, list: &[usize], glaze_w: i32) -> Vec<(i32, i32)> {
     let gap = sc(4);
+    let left_min = if glaze_w > 0 { sc(8) + glaze_w + sc(4) } else { gap };
     if !crate::uncombine() {
-        let (x0, bw, _) = geometry(width, list.len() as i32);
+        let (x0, bw, _) = geometry(width, list.len() as i32, glaze_w);
         return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
@@ -289,11 +298,11 @@ unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
     let side = clock_w() + tray;
     let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
     let compact_n = labeled.len() as i32 - labeled_n;
-    let avail = (width - side - 2 * gap).max(1);
+    let avail = (width - side - left_min - gap).max(1);
     let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, sc(15), sc(44), sc(160));
     let row_w = compact_n * bw + labeled_n * lw + (labeled.len() as i32 - 1).max(0) * gap;
     let right_limit = width - side - gap - row_w;
-    let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
+    let mut cur = if i18n::style::align_left() { left_min } else { ((width - row_w) / 2).min(right_limit).max(left_min) };
     labeled
         .into_iter()
         .map(|on| {
@@ -305,10 +314,14 @@ unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// CLOCK, CHEV, TAPP + the icon's place on this bar, a button index (0 = Start) or NONE.
+/// CLOCK, CHEV, TAPP + the icon's place on this bar, GlazeWM item, a button index (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(w, &mut r);
+    let mon = monitor_of(w);
+    if let Some(gk) = glaze::hit_strip_for_monitor(sc(8), x, mon) {
+        return gk;
+    }
     if x >= r.right - clock_w() {
         return CLOCK;
     }
@@ -318,7 +331,8 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
     let list = shown(w);
-    slots(r.right, &list).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
+    let glaze_w = glaze::strip_width_for_monitor(mon);
+    slots(r.right, &list, glaze_w).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -345,9 +359,12 @@ unsafe fn paint(hwnd: HWND) {
     let (top, bot) = (pad_y, cr.bottom - pad_y);
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
+    let mon = monitor_of(hwnd);
+    let [f_mono, f_mono_sm] = mono_fonts();
+    glaze::paint_strip_for_monitor(dc, sc(8), top, bot, hot, mon, f_mono, f_mono_sm);
     let fg = GetForegroundWindow();
     let list = shown(hwnd);
-    let slots = slots(cr.right, &list);
+    let slots = slots(cr.right, &list, glaze::strip_width_for_monitor(mon));
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
@@ -529,8 +546,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP));
             }
         }
+        WM_MOUSEWHEEL => {
+            if !vert() && glaze::active() {
+                let mut pt: POINT = zeroed();
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    if glaze::point_in_strip_for_monitor(sc(8), pt.x, monitor_of(hwnd)) {
+                        glaze::cycle_workspace(((wp >> 16) as i16) < 0);
+                        return 0;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-            press_button(hwnd, hit(hwnd, x), msg);
+            let h = hit(hwnd, x);
+            if msg == WM_LBUTTONDOWN && glaze::on_click_for_monitor(h, monitor_of(hwnd)) {
+                return 0;
+            }
+            press_button(hwnd, h, msg);
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
