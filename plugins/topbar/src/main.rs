@@ -3823,14 +3823,13 @@ unsafe fn paint(hwnd: HWND) {
         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
     });
 
-    // Subtle 1 px hairlines separating logical bar zones (apps | tray | system | clock)
+    // Subtle 1 px hairlines cleanly centered between tray | system | clock (no floating line left of ^)
     let sep_h = if compact { sc(6) } else { sc(8) };
     let sep_c = mix(pal().bg, pal().text, 0.12);
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sep_h, right: l.apps.0 - sc(5) + 1, bottom: mid + sep_h }, sep_c, 0);
-    if l.sys.0 > l.apps.1 + sc(2) || l.wid.0 == l.sys.0 {
-        fill(dc, RECT { left: l.sys.0 - sc(3), top: mid - sep_h, right: l.sys.0 - sc(3) + 1, bottom: mid + sep_h }, sep_c, 0);
-    }
-    fill(dc, RECT { left: l.clock.0 - sc(3), top: mid - sep_h, right: l.clock.0 - sc(3) + 1, bottom: mid + sep_h }, sep_c, 0);
+    let sep_sys = if l.wid.0 < l.sys.0 { l.sys.0 - sc(2) } else { (l.apps.1 + l.sys.0) / 2 };
+    fill(dc, RECT { left: sep_sys, top: mid - sep_h, right: sep_sys + 1, bottom: mid + sep_h }, sep_c, 0);
+    let sep_clk = (l.sys.1 + l.clock.0) / 2;
+    fill(dc, RECT { left: sep_clk, top: mid - sep_h, right: sep_clk + 1, bottom: mid + sep_h }, sep_c, 0);
 
     // tray apps
     glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
