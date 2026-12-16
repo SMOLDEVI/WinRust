@@ -72,7 +72,10 @@ fn c_border() -> Rgb {
     cr(pal().line)
 }
 fn c_sel() -> Rgb {
-    cr(pal().active)
+    // Soft translucent accent tint matching the taskbar & GlazeWM active pills
+    let (bg, ac) = (cr(pal().bg), cr(pal().accent));
+    let m = |a: u8, b: u8| ((a as u16 * 82 + b as u16 * 18) / 100) as u8;
+    (m(bg.0, ac.0), m(bg.1, ac.1), m(bg.2, ac.2))
 }
 fn c_accent() -> Rgb {
     cr(pal().accent)
@@ -942,7 +945,7 @@ unsafe fn apply_style(main: HWND) {
     let scale = st(|s| s.scale);
     let acrylic = acrylic_enabled();
     st(|s| s.acrylic = acrylic);
-    let qual = if acrylic { 4u32 /* ANTIALIASED_QUALITY: no ClearType fringes over Acrylic */ } else { CLEARTYPE_QUALITY as u32 };
+    let qual = CLEARTYPE_QUALITY as u32;
     let font = |px: i32, weight: i32, face: &str| {
         CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, qual, 0, wide(face).as_ptr()) as isize
     };

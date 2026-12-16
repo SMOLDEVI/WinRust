@@ -697,6 +697,12 @@ pub(crate) fn record_start_deact() {
     DEACT.set((Some(Kind::Start), unsafe { now_ms() }));
 }
 
+/// Returns true if Start was just deactivated by clicking its bar button (within 400 ms), consuming the flag.
+pub(crate) fn consume_start_deact() -> bool {
+    let (dk, t) = DEACT.replace((None, 0));
+    dk == Some(Kind::Start) && unsafe { now_ms() }.saturating_sub(t) < 400
+}
+
 /// Non-blocking snapshot of cached Start apps for the fullscreen Launchpad; refreshes in background when stale.
 pub(crate) fn snapshot_apps() -> Vec<crate::start_full::FullApp> {
     pinned_load();

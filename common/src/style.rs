@@ -684,14 +684,35 @@ fn hash(i: i32, j: i32, salt: u32) -> f32 {
     (x & 0xFFFF) as f32 / 65535.0
 }
 
+/// Checks both system (`%WINDIR%\Fonts`) and per-user (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`) font folders.
 fn font_file(name: &str) -> bool {
-    std::env::var_os("WINDIR").is_some_and(|w| PathBuf::from(w).join("Fonts").join(name).is_file())
+    let sys = std::env::var_os("WINDIR").is_some_and(|w| PathBuf::from(w).join("Fonts").join(name).is_file());
+    if sys {
+        return true;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .is_some_and(|l| PathBuf::from(l).join(r"Microsoft\Windows\Fonts").join(name).is_file())
 }
 
-/// The proportional UI font: Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
+/// The proportional UI font: classic hinted Segoe UI renders crisply in GDI without the variable-font hinting glitches
+/// of Segoe UI Variable Text at 11–13 px.
 pub fn sans_face() -> &'static str {
+    "Segoe UI"
+}
+
+/// Monospace tabular font for clocks, GlazeWM workspace numbers, and numeric widgets.
+/// Prefers JetBrainsMono Nerd Font when installed, then Cascadia Mono, then Consolas.
+pub fn mono_ui_face() -> &'static str {
     static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" })
+    F.get_or_init(|| {
+        if font_file("JetBrainsMonoNerdFont-Medium.ttf") || font_file("JetBrainsMonoNerdFont-Regular.ttf") {
+            "JetBrainsMono Nerd Font"
+        } else if font_file("CascadiaMono.ttf") {
+            "Cascadia Mono"
+        } else {
+            "Consolas"
+        }
+    })
 }
 
 /// The UI font of the current style.

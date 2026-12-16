@@ -283,11 +283,11 @@ pub(crate) fn toggle() {
     }
 }
 
-/// Computes the screen area available for the Launchpad (full primary monitor, keeping clear of the taskbar).
+/// Computes the screen area available for the Launchpad (full primary monitor, keeping clear of the taskbar even with autohide).
 unsafe fn full_rect() -> RECT {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
-    let bh = if i18n::style::autohide() { 0 } else { bar_h() + dock_gap() };
+    let bh = bar_h() + dock_gap();
     if vert() {
         if i18n::style::side() == i18n::style::Side::Left {
             RECT { left: bh, top: 0, right: sw, bottom: sh }
@@ -645,7 +645,7 @@ unsafe fn paint(hw: HWND) {
     SetBkMode(dc, TRANSPARENT as i32);
     let ui = wide(ui_face());
     let gf = wide(winrust_common::style::icon_face());
-    let mk = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 4 /* grayscale AA over Acrylic */, 0, f.as_ptr());
+    let mk = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, f.as_ptr());
     let f_search = mk(&ui, 15, 400);
     let f_ui = mk(&ui, 12, 400);
     let f_bold = mk(&ui, 12, 600);
@@ -657,10 +657,10 @@ unsafe fn paint(hw: HWND) {
         let searching = !s.query.trim().is_empty();
         let l = compute_layout(w, h, s.tab, searching, s.recent.len());
 
-        // 1. Search capsule
+        // 1. Search capsule (fill/stroke take arc diameter: sc(46) = full pill)
         let search_bg = mix(p.bg, p.text, 0.08);
-        fill(dc, l.search, search_bg, sc(23));
-        outline(dc, l.search, mix(p.accent, p.line, 0.45), sc(23));
+        fill(dc, l.search, search_bg, sc(46));
+        stroke(dc, l.search, mix(p.accent, p.line, 0.45), sc(46));
         SelectObject(dc, f_glyph);
         text(
             dc,
@@ -698,15 +698,17 @@ unsafe fn paint(hw: HWND) {
             let active = !searching && s.tab == *tab_k;
             let hot = s.hover == Hit::Tab(*tab_k);
             let bg_c = if active {
-                p.accent
+                mix(p.bg, p.accent, 0.26)
             } else if hot {
-                mix(p.bg, p.text, 0.14)
+                mix(p.bg, p.text, 0.12)
             } else {
-                mix(p.bg, p.text, 0.06)
+                mix(p.bg, p.text, 0.05)
             };
-            let fg_c = if active { 0x0012_0E0B } else { p.text };
-            fill(dc, *tr, bg_c, sc(16));
-            text(dc, tab_names[i].1, *tr, fg_c, DT_CENTER);
+            fill(dc, *tr, bg_c, sc(32));
+            if active {
+                stroke(dc, *tr, mix(p.bg, p.accent, 0.55), sc(32));
+            }
+            text(dc, tab_names[i].1, *tr, if active || hot { p.text } else { p.dim }, DT_CENTER);
         }
 
         // 3. Main apps grid (or Recent full grid)
@@ -740,9 +742,9 @@ unsafe fn paint(hw: HWND) {
                     let hot = s.hover == Hit::App(idx);
                     if selected || hot {
                         let fill_c = if selected { mix(p.bg, p.accent, 0.22) } else { mix(p.bg, p.text, 0.11) };
-                        fill(dc, card, fill_c, sc(12));
+                        fill(dc, card, fill_c, sc(20));
                         if selected {
-                            outline(dc, card, mix(p.accent, p.text, 0.2), sc(12));
+                            stroke(dc, card, mix(p.bg, p.accent, 0.50), sc(20));
                         }
                     }
 
@@ -815,9 +817,9 @@ unsafe fn paint(hw: HWND) {
             for (i, &rc) in l.recent_rects.iter().enumerate() {
                 let Some(item) = s.recent.get(i) else { break };
                 let hot = s.hover == Hit::Recent(i);
-                fill(dc, rc, mix(p.bg, p.text, if hot { 0.14 } else { 0.06 }), sc(10));
+                fill(dc, rc, mix(p.bg, p.text, if hot { 0.14 } else { 0.06 }), sc(18));
                 if hot {
-                    outline(dc, rc, mix(p.line, p.text, 0.25), sc(10));
+                    stroke(dc, rc, mix(p.line, p.text, 0.25), sc(18));
                 }
                 let badge = RECT { left: rc.left + sc(8), top: rc.top + sc(10), right: rc.left + sc(44), bottom: rc.bottom - sc(10) };
                 fill(dc, badge, mix(p.bg, item.badge_col, 0.28), sc(6));
@@ -843,8 +845,8 @@ unsafe fn paint(hw: HWND) {
         }
 
         // 5. Footer bar (user badge on left, utility + power buttons on right)
-        fill(dc, l.footer, mix(p.bg, p.text, 0.06), sc(14));
-        outline(dc, l.footer, mix(p.line, p.bg, 0.35), sc(14));
+        fill(dc, l.footer, mix(p.bg, p.text, 0.06), sc(24));
+        stroke(dc, l.footer, mix(p.line, p.bg, 0.35), sc(24));
         let av = RECT { left: l.footer.left + sc(10), top: l.footer.top + sc(10), right: l.footer.left + sc(40), bottom: l.footer.bottom - sc(10) };
         fill(dc, av, mix(p.bg, p.accent, 0.35), sc(15));
         let initial = s.user.chars().next().unwrap_or('U').to_uppercase().to_string();
@@ -889,17 +891,6 @@ unsafe fn paint(hw: HWND) {
     DeleteObject(bmp);
     DeleteDC(dc);
     EndPaint(hw, &ps);
-}
-
-unsafe fn outline(dc: HDC, r: RECT, col: u32, rad: i32) {
-    let pen = CreatePen(PS_SOLID, 1, col);
-    let op = SelectObject(dc, pen);
-    let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let d = rad * 2;
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(pen);
 }
 
 unsafe fn draw_app_placeholder(dc: HDC, x: i32, y: i32, sz: i32, name: &str, bg: u32, accent: u32, fg: u32, f: HFONT) {

@@ -853,7 +853,7 @@ unsafe fn island_fonts() -> Fonts {
             }
             let (face, gface) = (wide(winrust_common::style::sans_face()), wide(winrust_common::style::icon_face()));
             // ANTIALIASED_QUALITY (4) avoids ClearType RGB fringes over Acrylic glass.
-            let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 4, 0, f.as_ptr());
+            let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
             *f = Some((
                 Fonts {
                     big: font(&face, 28, 600),

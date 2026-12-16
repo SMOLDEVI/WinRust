@@ -573,12 +573,12 @@ fn apply_response(msg: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Bar strip geometry, hit-testing, and painting
+// Bar strip geometry, hit-testing, and Linear Glass × Soft Accent painting
 // ---------------------------------------------------------------------------
 
 fn pill_width(label: &str) -> i32 {
     let chars = label.chars().count() as i32;
-    (sc(14) + chars * sc(8)).max(sc(26))
+    (sc(12) + chars * sc(8)).max(sc(24))
 }
 
 /// Computes `(total_width, item_rects)` starting at `x0` along a horizontal taskbar.
@@ -586,7 +586,7 @@ pub(crate) fn layout_strip(x0: i32, top: i32, bot: i32, st: &GlazeState) -> (i32
     if !st.connected || st.workspaces.is_empty() {
         return (0, Vec::new());
     }
-    let gap = sc(3);
+    let gap = sc(2);
     let mut x = x0;
     let mut items = Vec::with_capacity(st.workspaces.len() + 2);
     for (i, ws) in st.workspaces.iter().enumerate() {
@@ -594,17 +594,18 @@ pub(crate) fn layout_strip(x0: i32, top: i32, bot: i32, st: &GlazeState) -> (i32
         items.push((GLAZE_WS0 - i as i32, RECT { left: x, top, right: x + w, bottom: bot }, ws.label.clone()));
         x += w + gap;
     }
-    // Tiling direction button (↔ / ↕)
+    // 1 px subtle vertical hairline sits in the 9 px breathing space before the tiling icon
+    x += sc(7);
     let dw = sc(24);
-    items.push((GLAZE_DIR, RECT { left: x + sc(2), top, right: x + sc(2) + dw, bottom: bot }, if st.vertical { "↕".into() } else { "↔".into() }));
-    x += sc(2) + dw + gap;
+    items.push((GLAZE_DIR, RECT { left: x, top, right: x + dw, bottom: bot }, String::new()));
+    x += dw + sc(4);
 
-    // Optional PAUSED or active binding mode badge (e.g. "resize")
+    // Optional PAUSED or active binding mode badge (e.g. "RESIZE")
     if st.paused || !st.binding_mode.is_empty() {
         let badge = if st.paused { "PAUSE".to_string() } else { st.binding_mode.to_uppercase() };
         let bw = sc(14) + badge.chars().count() as i32 * sc(7);
         items.push((GLAZE_PAUSE, RECT { left: x, top, right: x + bw, bottom: bot }, badge));
-        x += bw + gap;
+        x += bw + sc(4);
     }
     (x - x0 + sc(6), items)
 }
@@ -632,45 +633,89 @@ pub(crate) fn point_in_strip(x0: i32, x: i32) -> bool {
     w > 0 && x >= x0 && x < x0 + w
 }
 
-pub(crate) unsafe fn paint_strip(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32, f_bold: HFONT, f_small: HFONT) {
+/// Draws a crisp 1 px vector tiling-layout glyph (two mini panes side-by-side or stacked) instead of a chunky Unicode arrow.
+unsafe fn paint_tiling_glyph(dc: HDC, r: RECT, vertical: bool, col: u32) {
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    let sz = sc(11).max(9);
+    let x0 = cx - sz / 2;
+    let y0 = cy - sz / 2;
+    let x1 = x0 + sz;
+    let y1 = y0 + sz;
+    let pen = CreatePen(PS_SOLID, 1, col);
+    let op = SelectObject(dc, pen);
+    let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, x0, y0, x1, y1, sc(3), sc(3));
+    if vertical {
+        // Horizontal split line (stacked top/bottom panes)
+        MoveToEx(dc, x0 + 1, cy, null_mut());
+        LineTo(dc, x1 - 1, cy);
+    } else {
+        // Vertical split line (side-by-side left/right panes)
+        MoveToEx(dc, cx, y0 + 1, null_mut());
+        LineTo(dc, cx, y1 - 1);
+    }
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+}
+
+pub(crate) unsafe fn paint_strip(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32, f_mono: HFONT, f_mono_sm: HFONT) {
     if vert() || !active() {
         return;
     }
     let st = state();
     let (_, items) = layout_strip(x0, top, bot, &st);
     let p = pal();
-    let rad = sc(4);
+    let rad = sc(10); // diameter = 10 px (5 px corner radius), matched pixel-for-pixel by fill() and stroke()
+    let mid = (top + bot) / 2;
+    let sep_h = ((bot - top) / 4).max(sc(5));
+    let sep_col = mix(p.bg, p.text, 0.13);
+
     for (key, r, label) in items {
         let is_hot = hot == key;
         if key <= GLAZE_WS0 {
             let idx = (GLAZE_WS0 - key) as usize;
             let Some(ws) = st.workspaces.get(idx) else { continue };
-            let (bg, fg) = if ws.has_focus {
-                (p.accent, if style().light() { 0x00FF_FFFF } else { 0x0012_0E0B })
-            } else if ws.is_displayed {
-                (mix(p.bg, p.text, if is_hot { 0.22 } else { 0.14 }), p.text)
-            } else {
-                (mix(p.bg, p.text, if is_hot { 0.14 } else { 0.05 }), p.dim)
-            };
-            fill(dc, r, bg, rad);
-            if ws.is_displayed && !ws.has_focus {
-                // Subtle accent underline marks the active workspace on secondary monitors
+            if ws.has_focus {
+                // Soft translucent accent tint + 1 px anti-aliased accent rim + crisp white tabular numeral
+                fill(dc, r, mix(p.bg, p.accent, if is_hot { 0.30 } else { 0.22 }), rad);
+                stroke(dc, r, mix(p.bg, p.accent, 0.50), rad);
                 let ul = RECT { left: r.left + sc(6), top: r.bottom - sc(2), right: r.right - sc(6), bottom: r.bottom };
-                fill(dc, ul, p.accent, sc(1));
+                fill(dc, ul, p.accent, sc(2));
+                SelectObject(dc, f_mono);
+                text(dc, &label, r, p.text, DT_CENTER);
+            } else if ws.is_displayed {
+                // Secondary monitor active workspace: clean flat numeral, subtle hover pill, tiny accent pip
+                if is_hot {
+                    fill(dc, r, mix(p.bg, p.text, 0.09), rad);
+                }
+                let pip = RECT { left: (r.left + r.right) / 2 - sc(3), top: r.bottom - sc(2), right: (r.left + r.right) / 2 + sc(3), bottom: r.bottom };
+                fill(dc, pip, mix(p.bg, p.accent, 0.75), sc(2));
+                SelectObject(dc, f_mono);
+                text(dc, &label, r, p.text, DT_CENTER);
+            } else {
+                // Idle workspace: completely flat (no cheap boxes), gentle hover feedback only
+                if is_hot {
+                    fill(dc, r, mix(p.bg, p.text, 0.08), rad);
+                }
+                SelectObject(dc, f_mono);
+                text(dc, &label, r, if is_hot { p.text } else { p.dim }, DT_CENTER);
             }
-            SelectObject(dc, f_bold);
-            text(dc, &label, r, fg, DT_CENTER);
         } else if key == GLAZE_DIR {
-            let bg = mix(p.bg, p.text, if is_hot { 0.16 } else { 0.06 });
-            fill(dc, r, bg, rad);
-            SelectObject(dc, f_bold);
-            text(dc, &label, r, if is_hot { p.text } else { p.dim }, DT_CENTER);
+            // Hairline separator before the vector tiling icon
+            let sx = r.left - sc(5);
+            fill(dc, RECT { left: sx, top: mid - sep_h, right: sx + 1, bottom: mid + sep_h }, sep_col, 0);
+            if is_hot {
+                fill(dc, r, mix(p.bg, p.text, 0.09), rad);
+            }
+            paint_tiling_glyph(dc, r, st.vertical, if is_hot { p.text } else { mix(p.dim, p.text, 0.25) });
         } else if key == GLAZE_PAUSE {
-            let bg = if st.paused { BAD } else { p.accent };
-            let fg = if st.paused { 0x00FF_FFFF } else if style().light() { 0x00FF_FFFF } else { 0x0012_0E0B };
-            fill(dc, r, bg, rad);
-            SelectObject(dc, f_small);
-            text(dc, &label, r, fg, DT_CENTER);
+            let tint = if st.paused { BAD } else { p.accent };
+            fill(dc, r, mix(p.bg, tint, 0.24), rad);
+            stroke(dc, r, mix(p.bg, tint, 0.55), rad);
+            SelectObject(dc, f_mono_sm);
+            text(dc, &label, r, p.text, DT_CENTER);
         }
     }
 }
@@ -686,7 +731,7 @@ pub(crate) fn on_click(key: i32) -> bool {
         }
         return true;
     }
-    if key <= GLAZE_WS0 {
+    if (GLAZE_WS0 - 32..=GLAZE_WS0).contains(&key) {
         let idx = (GLAZE_WS0 - key) as usize;
         if let Some(ws) = state().workspaces.get(idx) {
             focus_workspace(&ws.name);
@@ -730,6 +775,14 @@ mod tests {
         assert_eq!((ws[0].name.as_str(), ws[0].label.as_str(), ws[0].has_focus, ws[0].is_displayed), ("1", "Web", false, true));
         assert_eq!((ws[1].name.as_str(), ws[1].label.as_str(), ws[1].has_focus, ws[1].is_displayed), ("2", "2", false, false));
         assert_eq!((ws[2].name.as_str(), ws[2].label.as_str(), ws[2].has_focus, ws[2].is_displayed), ("3", "3", true, true));
+    }
+
+    #[test]
+    fn on_click_ignores_tray_and_unrelated_keys() {
+        assert!(!on_click(-1000)); // TAPP (tray chevron) must never be swallowed by GlazeWM
+        assert!(!on_click(-999));
+        assert!(!on_click(0));
+        assert!(!on_click(-1));
     }
 
     #[test]

@@ -59,7 +59,7 @@ use windows_sys::Win32::{
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
             GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, PixelOffsetModeHalf, SmoothingModeAntiAlias,
-            GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
+            GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipDrawPath, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
         },
     },
     NetworkManagement::WiFi::*,
@@ -413,10 +413,10 @@ unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
 /// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
 fn clock_w() -> i32 {
     unsafe {
-        let [_, f_small, _, f_bold] = bar_fonts();
+        let [f_mono, f_mono_sm] = mono_fonts();
         let dc = CreateCompatibleDC(null_mut());
         let (tm, dt) = clock_texts();
-        let w = clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0);
+        let w = clock_cell_w(text_size(dc, f_mono, &tm).0, text_size(dc, f_mono_sm, &dt).0);
         DeleteDC(dc);
         w
     }
@@ -2701,7 +2701,7 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
-    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustExplorer" | "WinRustClip" | "WinRustBarSettings") {
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustExplorer" | "WinRustClip" | "WinRustBarSettings" | "topbar_fullstart" | "rs_launcher" | "rs_launcher_veil") {
         return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
     }
     let mut r: RECT = zeroed();
@@ -3009,6 +3009,40 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipCreateSolidFill(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), &mut br); // COLORREF -> ARGB
     GdipFillPath(g, br as *mut GpBrush, path);
     GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// Anti-aliased 1 px GDI+ rounded outline matching `fill()`'s exact diameter `rad` pixel-for-pixel.
+pub(crate) unsafe fn stroke(dc: HDC, r: RECT, c: u32, rad: i32) {
+    let rad = if style().square() { 0 } else { rad };
+    let (w, h) = ((r.right - r.left) as f32 - 1.0, (r.bottom - r.top) as f32 - 1.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if rad <= 0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        let br = CreateSolidBrush(c);
+        FrameRect(dc, &r, br);
+        DeleteObject(br);
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (x, y) = (r.left as f32 + 0.5, r.top as f32 + 0.5);
+    let d = ((rad as f32) - 1.0).max(1.0).min(w).min(h);
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    let mut pen: *mut GpPen = null_mut();
+    let argb = 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    GdipCreatePen1(argb, 1.0, UnitPixel, &mut pen);
+    GdipDrawPath(g, pen, path);
+    GdipDeletePen(pen);
     GdipDeletePath(path);
     GdipDeleteGraphics(g);
 }
@@ -3333,6 +3367,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 thread_local! {
     static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
     static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static MONO_FONTS: Cell<([HFONT; 2], u64)> = const { Cell::new(([null_mut(); 2], 0)) };
 }
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
@@ -3417,13 +3452,33 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
         DeleteObject(f);
     });
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    // Grayscale AA (4) avoids ClearType RGB subpixel fringing when unmixed onto translucent Acrylic glass.
-    let quality = if acrylic { 4 } else { 5 };
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, quality, 0, f.as_ptr());
+    // ClearType (5) on hinted Segoe UI keeps glyphs crisp and even at 11–13 px over Acrylic.
+    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
     let (base_txt, base_sm, base_glyph) = if compact { (12, 11, 14.0) } else { (13, 12, 16.0) };
     let icon_px = (base_glyph * icon_size as f32 / 100.0).round() as i32;
     let fonts = [font(&face, base_txt * pct / 100, 400), font(&face, base_sm * pct / 100, 400), font(&gface, icon_px, 400), font(&face, base_txt * pct / 100, 600)];
     FONTS.set((fonts, key));
+    fonts
+}
+
+/// Tabular monospace fonts (JetBrainsMono Nerd Font / Cascadia Mono / Consolas) for GlazeWM workspaces, clock, and layout indicator.
+unsafe fn mono_fonts() -> [HFONT; 2] {
+    let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 };
+    let compact = compact_bar();
+    let face_name = winrust_common::style::mono_ui_face();
+    let key = key_of((SCALE.get().to_bits(), face_name, pct, compact));
+    let (fonts, k) = MONO_FONTS.get();
+    if k == key {
+        return fonts;
+    }
+    fonts.iter().filter(|f| !f.is_null()).for_each(|&f| {
+        DeleteObject(f);
+    });
+    let face = wide(face_name);
+    let font = |px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let (base_m, base_sm) = if compact { (11, 10) } else { (12, 11) };
+    let fonts = [font((base_m * pct / 100).max(10), 500), font((base_sm * pct / 100).max(9), 400)];
+    MONO_FONTS.set((fonts, key));
     fonts
 }
 
@@ -3662,10 +3717,11 @@ unsafe fn paint(hwnd: HWND) {
     // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
     let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
     let hot = if dragging.is_some() { -1 } else { HOT.get() };
-    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
+    let active_bg = mix(pal().bg, pal().accent, 0.22); // soft translucent accent tint matching GlazeWM strip
+    let [f_mono, f_mono_sm] = mono_fonts();
 
     paint_lead(dc, &l, hot, f_glyph, cell);
-    glaze::paint_strip(dc, l.glaze_x, top, bot, hot, f_bold, f_small);
+    glaze::paint_strip(dc, l.glaze_x, top, bot, hot, f_mono, f_mono_sm);
 
     // Start, pinned apps, open windows (center)
     SelectObject(dc, f_txt);
@@ -3752,9 +3808,14 @@ unsafe fn paint(hwnd: HWND) {
         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
     });
 
-    // a hairline between the app buttons and the tray side
-    let sep_h = if compact { sc(6) } else { sc(9) };
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sep_h, right: l.apps.0 - sc(5) + 1, bottom: mid + sep_h }, pal().line, 0);
+    // Subtle 1 px hairlines separating logical bar zones (apps | tray | system | clock)
+    let sep_h = if compact { sc(6) } else { sc(8) };
+    let sep_c = mix(pal().bg, pal().text, 0.12);
+    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sep_h, right: l.apps.0 - sc(5) + 1, bottom: mid + sep_h }, sep_c, 0);
+    if l.sys.0 > l.apps.1 + sc(2) || l.wid.0 == l.sys.0 {
+        fill(dc, RECT { left: l.sys.0 - sc(3), top: mid - sep_h, right: l.sys.0 - sc(3) + 1, bottom: mid + sep_h }, sep_c, 0);
+    }
+    fill(dc, RECT { left: l.clock.0 - sc(3), top: mid - sep_h, right: l.clock.0 - sc(3) + 1, bottom: mid + sep_h }, sep_c, 0);
 
     // tray apps
     glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
@@ -3789,7 +3850,7 @@ unsafe fn paint(hwnd: HWND) {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg * 0.55), pal().accent, 0.25 * pg), sc(4));
     }
     let x = tb.left + sc(SYS_LANG);
-    SelectObject(dc, f_bold);
+    SelectObject(dc, f_mono);
     LANG_LABEL.with_borrow(|label| text(dc, label, cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER));
     net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
@@ -3811,23 +3872,23 @@ unsafe fn paint(hwnd: HWND) {
         text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
-    // time (semibold) over the date (dimmed), or side-by-side on a single line in 28 px compact mode
+    // Tabular monospace clock (JetBrainsMono Nerd Font): crisp, aligned digits in both 28 px compact and standard height
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     if compact {
-        let tw = text_size(dc, f_bold, &tm).0;
-        let dw = text_size(dc, f_small, &dt).0;
+        let tw = text_size(dc, f_mono, &tm).0;
+        let dw = text_size(dc, f_mono_sm, &dt).0;
         let gap = sc(6);
         let x0 = cb.left + ((cb.right - cb.left) - (tw + gap + dw)) / 2;
-        SelectObject(dc, f_bold);
+        SelectObject(dc, f_mono);
         text(dc, &tm, RECT { left: x0, top: cb.top, right: x0 + tw, bottom: cb.bottom }, pal().text, DT_LEFT);
-        SelectObject(dc, f_small);
+        SelectObject(dc, f_mono_sm);
         text(dc, &dt, RECT { left: x0 + tw + gap, top: cb.top, right: x0 + tw + gap + dw, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_LEFT);
     } else {
-        SelectObject(dc, f_bold);
+        SelectObject(dc, f_mono);
         text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-        SelectObject(dc, f_small);
+        SelectObject(dc, f_mono_sm);
         text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
     }
@@ -4825,7 +4886,16 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 ti.into_iter().for_each(|ti| tray_click(ti, left));
             }
         }
-        0 if left => fly::toggle_click(fly::Kind::Start),
+        0 if left => {
+            if opt(Opt::FullStart) != 0 {
+                // Defer toggle out of WM_LBUTTONDOWN via WIN_START (identical to pressing the Win key)
+                if !fly::consume_start_deact() {
+                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                }
+            } else {
+                fly::toggle_click(fly::Kind::Start);
+            }
+        }
         0 => start_menu(),
         1.. => {
             let (wins, pin) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
@@ -5587,7 +5657,7 @@ mod tests {
         const LOCALES: [(u32, &str); 5] = [(0x0409, "en-US"), (0x0419, "ru-RU"), (0x0411, "ja-JP"), (0x0416, "pt-BR"), (0x0804, "zh-CN")];
         unsafe {
             SCALE.set(2.0); // the 200 % case, the tightest one: everything else scales with it
-            let [_, f_date, _, f_time] = bar_fonts(); // the fonts the bar paints the clock with
+            let [f_time, f_date] = mono_fonts(); // the fonts the bar paints the clock with
             let dc = CreateCompatibleDC(null_mut());
             for (locale, name) in LOCALES {
                 let (tm, dt) = clock_texts_of(locale);
