@@ -116,6 +116,9 @@ const F_HINT: usize = 4;
 struct St {
     scale: f32,
     round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
+    main_hw: isize,
+    veil: isize,
+    acrylic: bool,
     fonts: [isize; 5],
     text: Vec<u16>,
     results: Vec<String>,
@@ -227,13 +230,148 @@ unsafe fn start_anim(h: HWND) {
     SetTimer(h, T_ANIM, 15, None);
 }
 
+fn acrylic_enabled() -> bool {
+    let Some(dir) = std::env::var_os("APPDATA") else { return false };
+    std::fs::read_to_string(std::path::PathBuf::from(dir).join("topbar-acrylic.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|v| v != 0)
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut core::ffi::c_void,
+    cb_data: usize,
+}
+
+#[repr(C)]
+struct DwmMargins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+unsafe fn set_dwm_acrylic(hwnd: HWND, enable: bool, bg_colorref: u32) {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    type ExtendFrameFn = unsafe extern "system" fn(HWND, *const DwmMargins) -> i32;
+
+    if let Some(dwm) = {
+        let m = GetModuleHandleW(wide("dwmapi.dll").as_ptr());
+        if !m.is_null() { GetProcAddress(m, c"DwmExtendFrameIntoClientArea".as_ptr() as *const u8) } else { None }
+    } {
+        let extend: ExtendFrameFn = core::mem::transmute(dwm);
+        let margins = if enable {
+            DwmMargins { left: -1, right: -1, top: -1, bottom: -1 }
+        } else {
+            DwmMargins { left: 0, right: 0, top: 0, bottom: 0 }
+        };
+        extend(hwnd, &margins);
+    }
+
+    let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if user32.is_null() {
+        return;
+    }
+    let Some(proc_ptr) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr() as *const u8) else {
+        return;
+    };
+    let set_wca: SetWcaFn = core::mem::transmute(proc_ptr);
+    let mut policy = if enable {
+        let tint_a: u32 = if style().light() { 195 } else { 155 };
+        AccentPolicy {
+            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            accent_flags: 2,
+            gradient_color: (tint_a << 24) | (bg_colorref & 0x00FF_FFFF),
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: (&mut policy as *mut AccentPolicy).cast(),
+        cb_data: size_of::<AccentPolicy>(),
+    };
+    set_wca(hwnd, &mut data);
+}
+
+/// Porter-Duff color unmixing against flat `bg` (DIB `0x00RRGGBB`): untouched pixels become pure transparent Acrylic.
+fn unmix_pixel(bg: u32, fg: u32) -> u32 {
+    let rgb = fg & 0x00FF_FFFF;
+    if rgb == bg {
+        return 0;
+    }
+    let need = |s: u32| -> u32 {
+        let f = (rgb >> s) & 255;
+        let b = (bg >> s) & 255;
+        if f > b {
+            let denom = (255 - b).max(1);
+            ((f - b) * 255 + denom / 2) / denom
+        } else if f < b {
+            let denom = b.max(1);
+            ((b - f) * 255 + denom / 2) / denom
+        } else {
+            0
+        }
+    };
+    let a = need(16).max(need(8)).max(need(0)).clamp(1, 255);
+    let inv = 255 - a;
+    let ch = |s: u32| {
+        let f = (rgb >> s) & 255;
+        let b = (bg >> s) & 255;
+        let bg_part = (b * inv + 127) / 255;
+        f.saturating_sub(bg_part).min(a) << s
+    };
+    (a << 24) | ch(16) | ch(8) | ch(0)
+}
+
+unsafe extern "system" fn veil_proc(hw: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hw, &mut ps);
+            let mut r: RECT = zeroed();
+            GetClientRect(hw, &mut r);
+            let br = CreateSolidBrush(0x0008_0505);
+            FillRect(dc, &r, br);
+            DeleteObject(br);
+            EndPaint(hw, &ps);
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let main = st(|s| s.main_hw) as HWND;
+            if !main.is_null() {
+                hide(main);
+            }
+            0
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => DefWindowProcW(hw, m, wp, lp),
+    }
+}
+
 unsafe fn show(h: HWND, run: bool) {
     load_mods(h);
+    if acrylic_enabled() != st(|s| s.acrylic) {
+        apply_style(h);
+    }
     if run {
         let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
         st(|s| s.programs = p);
     }
-    let (x, y) = {
+    let ((x, y), mon_rc) = {
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
@@ -241,7 +379,10 @@ unsafe fn show(h: HWND, run: bool) {
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
         let w = st(|s| (W as f32 * s.scale) as i32);
-        (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
+        (
+            (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5),
+            mi.rcMonitor,
+        )
     };
     st(|s| {
         s.text.clear();
@@ -257,8 +398,22 @@ unsafe fn show(h: HWND, run: bool) {
         s.th = target_height(s);
         (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 0.0, 1.0, 16.0 * s.scale, x, y, None);
     });
-    let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
-    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    let (w, hgt, slide, veil, acrylic) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32, s.veil as HWND, s.acrylic));
+    if !veil.is_null() {
+        SetLayeredWindowAttributes(veil, 0, 0, LWA_ALPHA);
+        SetWindowPos(
+            veil,
+            HWND_TOPMOST,
+            mon_rc.left,
+            mon_rc.top,
+            (mon_rc.right - mon_rc.left).max(1),
+            (mon_rc.bottom - mon_rc.top).max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    if !acrylic {
+        SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    }
     SetWindowPos(h, HWND_TOPMOST, x, y + slide, w, hgt, SWP_SHOWWINDOW);
     winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     place_ime(h); // before the first keystroke: an IME turned on inside the card must not fall back to (0, 0)
@@ -281,7 +436,7 @@ fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
 }
 
 unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
+    let (alpha, x, y, w, hgt, moving, gone, region, veil, acrylic) = st(|s| {
         let now = Instant::now();
         let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
         s.last = Some(now);
@@ -293,9 +448,15 @@ unsafe fn step(h: HWND) {
         ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
         ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region, s.veil as HWND, s.acrylic)
     });
-    SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+    if !veil.is_null() {
+        let veil_a = (alpha * if style().light() { 70.0 } else { 115.0 }).round() as u8;
+        SetLayeredWindowAttributes(veil, 0, veil_a, LWA_ALPHA);
+    }
+    if !acrylic {
+        SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+    }
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
     SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
     if region {
@@ -305,6 +466,9 @@ unsafe fn step(h: HWND) {
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
+        if !veil.is_null() {
+            ShowWindow(veil, SW_HIDE);
+        }
         KillTimer(h, T_ANIM);
         KillTimer(h, T_CARET);
     } else if !moving {
@@ -776,8 +940,11 @@ unsafe fn text_changed(h: HWND) {
 /// Fonts and frame of the current WinRust style: at start, and again when the topbar broadcasts a style change.
 unsafe fn apply_style(main: HWND) {
     let scale = st(|s| s.scale);
+    let acrylic = acrylic_enabled();
+    st(|s| s.acrylic = acrylic);
+    let qual = if acrylic { 4u32 /* ANTIALIASED_QUALITY: no ClearType fringes over Acrylic */ } else { CLEARTYPE_QUALITY as u32 };
     let font = |px: i32, weight: i32, face: &str| {
-        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(face).as_ptr()) as isize
+        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, qual, 0, wide(face).as_ptr()) as isize
     };
     let face = ui_face();
     let fonts = [font(22, 400, face), font(16, 600, face), font(13, 400, face), font(20, 400, winrust_common::style::icon_face()), font(12, 400, face)];
@@ -786,14 +953,23 @@ unsafe fn apply_style(main: HWND) {
             DeleteObject(f as _);
         }
     }
+    let ex = GetWindowLongPtrW(main, GWL_EXSTYLE);
+    if acrylic {
+        if ex & (WS_EX_LAYERED as isize) != 0 {
+            SetWindowLongPtrW(main, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        }
+    } else if ex & (WS_EX_LAYERED as isize) == 0 {
+        SetWindowLongPtrW(main, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+    }
     // Windows 11: rounded corners (square in the terminal and tiling styles), dark frame, border colour. Windows 10 rejects the corner attribute.
     let square = style().square();
     let (round, dark, border) = (if square { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
     let hr = DwmSetWindowAttribute(main, 33, &round as *const _ as _, 4);
     DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
     DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
-    st(|s| s.round_with_region = hr != 0 && !square);
-    if square {
+    set_dwm_acrylic(main, acrylic, rgb(c_bg()));
+    st(|s| s.round_with_region = hr != 0 && !square && !acrylic);
+    if square || acrylic {
         SetWindowRgn(main, null_mut(), 1);
     }
 }
@@ -1886,11 +2062,30 @@ unsafe fn paint(h: HWND) {
     let dc = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
-    let (w, hgt) = (rc.right, rc.bottom);
+    let (w, hgt) = (rc.right.max(1), rc.bottom.max(1));
+    let acrylic = st(|s| s.acrylic);
     let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
+    let (bmp, bits) = if acrylic {
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -hgt;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        let mut ptr = null_mut();
+        (CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut ptr, null_mut(), 0), ptr as *mut u32)
+    } else {
+        (CreateCompatibleBitmap(dc, w, hgt), null_mut())
+    };
     let old = SelectObject(mem, bmp);
     draw(mem, w, hgt, &v);
+    if acrylic && !bits.is_null() {
+        GdiFlush();
+        let bg_c = c_bg();
+        let bg_dib = (bg_c.0 as u32) << 16 | (bg_c.1 as u32) << 8 | bg_c.2 as u32;
+        let px = std::slice::from_raw_parts_mut(bits, (w * hgt) as usize);
+        px.iter_mut().for_each(|p| *p = unmix_pixel(bg_dib, *p));
+    }
     BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
@@ -2109,6 +2304,33 @@ fn main() {
             lpszMenuName: null(),
             lpszClassName: cls.as_ptr(),
         });
+        let vcls = wide("rs_launcher_veil");
+        RegisterClassW(&WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(veil_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hi,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: vcls.as_ptr(),
+        });
+        let veil = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            vcls.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        );
         let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
         if main.is_null() {
             let msg = wide(&format!("cannot create window (error {})", GetLastError()));
@@ -2116,7 +2338,11 @@ fn main() {
             return;
         }
 
-        st(|s| s.scale = scale);
+        st(|s| {
+            s.scale = scale;
+            s.main_hw = main as isize;
+            s.veil = veil as isize;
+        });
         apply_style(main);
 
         if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {

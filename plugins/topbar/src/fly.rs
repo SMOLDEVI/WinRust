@@ -3017,6 +3017,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
+            // Ignore transient WA_INACTIVE right after opening (e.g. Win-key release / Explorer focus bounce)
+            if k == Kind::Start && now_ms().saturating_sub(T0.get()) < 180 {
+                force_fg(hw);
+                return 0;
+            }
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
             if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
@@ -3390,6 +3395,7 @@ mod tests {
     /// window behind it (CreateWindowExW failed) does not turn the button into a close-only no-op.
     #[test]
     fn win_button_always_opens_start() {
+        let prev_full = crate::opt_vals()[crate::Opt::FullStart as usize].swap(0, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             SetProcessDPIAware();
             init(GetModuleHandleW(null()));
@@ -3411,6 +3417,7 @@ mod tests {
             assert!(is_open(Kind::Start) && IsWindow(FH.get()) != 0, "the press opens a real panel");
             close_now();
         }
+        crate::opt_vals()[crate::Opt::FullStart as usize].store(prev_full, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[test]

@@ -27,7 +27,6 @@ struct RecentItem {
     name: String,
     parent: String,
     path: String,
-    is_dir: bool,
     tag: &'static str,
     badge_col: u32,
 }
@@ -56,7 +55,6 @@ enum Hit {
 
 struct Layout {
     w: i32,
-    h: i32,
     search: RECT,
     clear: RECT,
     tabs: [(Tab, RECT); 3],
@@ -78,6 +76,7 @@ static RECENT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static RECENT_LOADING: AtomicBool = AtomicBool::new(false);
 static FULL_HW: AtomicIsize = AtomicIsize::new(0);
 static FULL_OPEN: AtomicBool = AtomicBool::new(false);
+static OPENED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct FullIconQueue {
     fifo: VecDeque<(Vec<u16>, i32)>,
@@ -248,7 +247,7 @@ fn load_recent_bg(limit: usize) -> Vec<RecentItem> {
             let name = tp.file_name().and_then(|n| n.to_str()).unwrap_or(&d.target).to_string();
             let parent = tp.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_string();
             let (tag, badge_col) = classify_recent(&d.target, is_dir);
-            out.push(RecentItem { name, parent, path: d.target, is_dir, tag, badge_col });
+            out.push(RecentItem { name, parent, path: d.target, tag, badge_col });
         }
         windows::Win32::System::Com::CoUninitialize();
     }
@@ -446,10 +445,12 @@ fn open_now() {
             refilter(s);
         });
 
+        OPENED_AT.store(now_ms(), Relaxed);
         FULL_OPEN.store(true, Relaxed);
         ShowWindow(hw, SW_SHOW);
         RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         force_fg(hw);
+        let _ = SetForegroundWindow(hw);
     }
 }
 
@@ -548,7 +549,6 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
 
     Layout {
         w,
-        h,
         search,
         clear,
         tabs,
@@ -1019,7 +1019,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_ACTIVATE => {
-            if (wp & 0xFFFF) == 0 && is_open() {
+            // Ignore transient WA_INACTIVE fired during the first 200 ms of ShowWindow/force_fg/Win-key release
+            if (wp & 0xFFFF) == 0 && is_open() && now_ms().saturating_sub(OPENED_AT.load(Relaxed)) >= 200 {
                 fly::record_start_deact();
                 close();
             }

@@ -37,6 +37,7 @@ mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod start_full; // opt-in instant fullscreen Launchpad Start menu over GPU DWM Acrylic
+mod glaze; // native GlazeWM v3 workspace & tiling strip (replaces Zebar with 0 external deps)
 mod thumbs;
 mod preview_material;
 mod wmi;
@@ -241,8 +242,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart }
-pub(crate) const OPTS: [(Opt, &str); 29] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart, NoGlazeWm, GlazeMinimal }
+pub(crate) const OPTS: [(Opt, &str); 31] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -272,6 +273,8 @@ pub(crate) const OPTS: [(Opt, &str); 29] = [
     (Opt::RecFollowSpeed, "topbar-rec-follow-speed.txt"), // 0 smooth, 1 medium, 2 fast
     (Opt::Acrylic, "topbar-acrylic.txt"), // 1: enable native Windows 11 DWM Acrylic blur on top of the bar & Dynamic Island
     (Opt::FullStart, "topbar-full-start.txt"), // 1: instant fullscreen Launchpad Start menu over DWM Acrylic
+    (Opt::NoGlazeWm, "topbar-no-glazewm.txt"), // 1: disable automatic GlazeWM v3 IPC workspace strip
+    (Opt::GlazeMinimal, "topbar-glaze-minimal.txt"), // 1: hide taskbar window buttons while GlazeWM is connected (Zebar/Waybar mode)
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2249,6 +2252,7 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
 
 struct Layout {
     gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
+    glaze_x: i32, // GlazeWM v3 workspace & tiling strip (immediately after gear/Start on the left)
     start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
     x0: i32,      // first slot of the main group: Search, Task View, then Start (unless start_left) and apps
     bw: i32,
@@ -2384,6 +2388,10 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
+fn glaze_minimal() -> bool {
+    glaze::active() && opt(Opt::GlazeMinimal) != 0
+}
+
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
     let clock = (w - sc(6) - clock_w(), w - sc(6));
@@ -2392,17 +2400,18 @@ fn layout(w: i32) -> Layout {
     let wid = (sys.0 - widgets::width(), sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let sl = i18n::style::start_left();
-    let btns_len = primary_n() as i32;
+    let glaze_w = glaze::strip_width();
+    let btns_len = if glaze_minimal() { 1 } else { primary_n() as i32 };
     let lead = lead_keys().len() as i32;
     let sz_idx = i18n::style::bar_size() as usize % 4;
-    if show_labels() {
+    if show_labels() && !glaze_minimal() {
         let labeled: Vec<bool> = BTNS.with_borrow(|b| b.iter().take(primary_n()).enumerate().map(|(i, b)| i > 0 && !b.wins.is_empty()).collect());
         let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8, -14][sz_idx]), sc(160 + [-12, 0, 20, -24][sz_idx]));
         let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
         let compact_n = lead + i32::from(!sl) + idle_pins;
         let right_edge = apps.0 - sc(8);
-        let base_left = sc(GEAR_X.0) + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
+        let base_left = sc(GEAR_X.0) + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) } + glaze_w;
         let avail = (right_edge - (base_left + if sl { icon_max + gap } else { 0 })).max(1);
         let (bw, lw) = compute_widths(avail, gap, compact_n, labeled_n, icon_min, icon_max, label_max);
         let (start_left_x, gear_x) = if sl {
@@ -2411,7 +2420,8 @@ fn layout(w: i32) -> Layout {
         } else {
             (0, sc(GEAR_X.0))
         };
-        let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
+        let glaze_x = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
+        let left_min = glaze_x + glaze_w;
         let gaps = (compact_n + labeled_n - 1).max(0) * gap;
         let row_w = compact_n * bw + labeled_n * lw + gaps;
         let right_limit = right_edge - row_w;
@@ -2431,7 +2441,7 @@ fn layout(w: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        return Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w };
+        return Layout { lead, gear_x, glaze_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x, btn_w };
     }
     // A Win 11 taskbar button has one fixed width: the icon plus the same air on both sides. Deriving it from "whatever is
     // left" made the whole row breathe with the tray, the clock and the widgets, so one digit more in "CPU 100%" shrank
@@ -2441,7 +2451,8 @@ fn layout(w: i32) -> Layout {
     let group_n = (total_n - i32::from(sl)).max(1);
     let pitch = icon_px() + 2 * sc(8);
     let gear_air = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let left_min = sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
+    let glaze_base = sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air;
+    let left_min = glaze_base + glaze_w; // clear of gear, Start (if pinned left), and GlazeWM workspace strip
     let room = (apps.0 - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
     let bw = if group_n * (pitch + gap) - gap <= room { pitch } else { (((room + gap) / group_n) - gap).clamp(sc(16), pitch) };
     let group_w = group_n * (bw + gap) - gap;
@@ -2449,9 +2460,10 @@ fn layout(w: i32) -> Layout {
     let right_limit = (apps.0 - sc(8) - group_w).max(left_min);
     let start_left_x = if sl { sc(GEAR_X.0) } else { 0 };
     let gear_x = if sl { sc(GEAR_X.0) + bw + gap } else { sc(GEAR_X.0) };
+    let glaze_x = gear_x + gear_air;
     let x0 = if i18n::style::align_left() { left_min } else { ((w - group_w) / 2).clamp(left_min, right_limit) };
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new() }
+    Layout { lead, gear_x, glaze_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, btn_x: Vec::new(), btn_w: Vec::new() }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -2469,6 +2481,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         }
     } else if gear && x < l.gear_x + sc(GEAR_X.1) {
         return GEAR;
+    }
+    if let Some(gk) = glaze::hit_strip(l.glaze_x, x) {
+        return gk;
     }
     if x >= l.clock.1 {
         return SHOWDESK;
@@ -2508,7 +2523,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         }
         return NONE;
     }
-    let n = primary_n() as i32 + l.lead - i32::from(sl);
+    let n = (if glaze_minimal() { 1 } else { primary_n() as i32 }) + l.lead - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
     if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
 }
@@ -3650,11 +3665,12 @@ unsafe fn paint(hwnd: HWND) {
     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
 
     paint_lead(dc, &l, hot, f_glyph, cell);
+    glaze::paint_strip(dc, l.glaze_x, top, bot, hot, f_bold, f_small);
 
     // Start, pinned apps, open windows (center)
     SelectObject(dc, f_txt);
     BTNS.with_borrow(|btns| {
-        let n = btns.len().min(PRIMARY_N.get());
+        let n = if glaze_minimal() { btns.len().min(1) } else { btns.len().min(PRIMARY_N.get()) };
         let keys: Vec<Option<DragButton>> = (0..n).map(|i| if i == 0 { None } else { key_for_button(&btns[i]) }).collect();
         let mut order: Vec<usize> = (0..n).collect();
         if let Some((d, _)) = &dragging {
@@ -4723,6 +4739,9 @@ fn pill_text(q: &str) -> String {
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
+    if left && glaze::on_click(h) {
+        return;
+    }
     match h {
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
         SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
@@ -5097,6 +5116,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSEWHEEL => {
+            if !vert() && glaze::active() {
+                let mut pt: POINT = zeroed();
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    if glaze::point_in_strip(bar_layout(hwnd).glaze_x, pt.x) {
+                        glaze::cycle_workspace(((wp >> 16) as i16) < 0);
+                        return 0;
+                    }
+                }
+            }
             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
             KillTimer(hwnd, 2);
@@ -5268,6 +5296,7 @@ fn main() {
         fly::init(GetModuleHandleW(null()));
         thread::spawn(fly::load_apps);
         start_full::warm_recent();
+        glaze::start();
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
