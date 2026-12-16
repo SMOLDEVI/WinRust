@@ -242,8 +242,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart, NoGlazeWm, GlazeMinimal }
-pub(crate) const OPTS: [(Opt, &str); 31] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, IslandHideToasts, RecFollow, RecFollowSpeed, Acrylic, FullStart, NoGlazeWm, GlazeMinimal, NoDate, NoBatPct }
+pub(crate) const OPTS: [(Opt, &str); 33] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -275,6 +275,8 @@ pub(crate) const OPTS: [(Opt, &str); 31] = [
     (Opt::FullStart, "topbar-full-start.txt"), // 1: instant fullscreen Launchpad Start menu over DWM Acrylic
     (Opt::NoGlazeWm, "topbar-no-glazewm.txt"), // 1: disable automatic GlazeWM v3 IPC workspace strip
     (Opt::GlazeMinimal, "topbar-glaze-minimal.txt"), // 1: hide taskbar window buttons while GlazeWM is connected (Zebar/Waybar mode)
+    (Opt::NoDate, "topbar-no-date.txt"), // 1: compact single-line clock without date
+    (Opt::NoBatPct, "topbar-no-bat-pct.txt"), // 1: show only battery icon without percentage text
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -396,10 +398,13 @@ fn bar_h() -> i32 {
     let d = [-6, 0, 8, -20][i18n::style::bar_size() as usize % 4]; // small / normal / large / compact (28 px)
     if vert() { sc(60 + d) } else { sc(BAR_H + d) }
 }
+fn sys_bat_w() -> i32 {
+    if opt(Opt::NoBatPct) != 0 { SYS_BAT_W + 6 } else { SYS_BAT }
+}
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
 fn sys_w() -> i32 {
-    sc(SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    sc(SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { sys_bat_w() } else { 0 })
 }
 /// Width and height of `s` in the font `f` of `dc`.
 unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
@@ -421,8 +426,11 @@ fn clock_w() -> i32 {
         w
     }
 }
-/// The cell of the clock: the wider of its two lines (or both side-by-side in 28 px compact mode) plus the same air on both sides.
+/// The cell of the clock: the wider of its two lines (or both side-by-side in 28 px compact mode, or time only when NoDate is on) plus air on both sides.
 fn clock_cell_w(tw: i32, dw: i32) -> i32 {
+    if opt(Opt::NoDate) != 0 {
+        return (tw + 2 * sc(CLOCK_PAD)).max(sc(48));
+    }
     let inner = if compact_bar() { tw + sc(6) + dw } else { tw.max(dw) };
     (inner + 2 * sc(CLOCK_PAD)).max(sc(CLOCK_MIN))
 }
@@ -3350,18 +3358,25 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
         battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct, ac, col);
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
-        SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        if opt(Opt::NoBatPct) == 0 {
+            SelectObject(dc, f_small);
+            text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        }
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
-    let mid = (cb.top + cb.bottom) / 2;
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if opt(Opt::NoDate) != 0 {
+        SelectObject(dc, f_bold);
+        text(dc, &tm, cb, pal().text, DT_CENTER);
+    } else {
+        let mid = (cb.top + cb.bottom) / 2;
+        SelectObject(dc, f_bold);
+        text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+        SelectObject(dc, f_small);
+        text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    }
 }
 
 thread_local! {
@@ -3868,15 +3883,20 @@ unsafe fn paint(hwnd: HWND) {
         fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
         battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct, ac, col);
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
-        SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        if opt(Opt::NoBatPct) == 0 {
+            SelectObject(dc, f_txt);
+            text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        }
     }
 
     // Tabular monospace clock (JetBrainsMono Nerd Font): crisp, aligned digits in both 28 px compact and standard height
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
-    if compact {
+    if opt(Opt::NoDate) != 0 {
+        SelectObject(dc, f_mono);
+        text(dc, &tm, cb, pal().text, DT_CENTER);
+    } else if compact {
         let tw = text_size(dc, f_mono, &tm).0;
         let dw = text_size(dc, f_mono_sm, &dt).0;
         let gap = sc(6);
@@ -5655,6 +5675,7 @@ mod tests {
     fn clock_cell_fits_every_locale() {
         use super::*;
         const LOCALES: [(u32, &str); 5] = [(0x0409, "en-US"), (0x0419, "ru-RU"), (0x0411, "ja-JP"), (0x0416, "pt-BR"), (0x0804, "zh-CN")];
+        let prev = opt_vals()[Opt::NoDate as usize].swap(0, Relaxed);
         unsafe {
             SCALE.set(2.0); // the 200 % case, the tightest one: everything else scales with it
             let [f_time, f_date] = mono_fonts(); // the fonts the bar paints the clock with
@@ -5667,8 +5688,12 @@ mod tests {
                 assert!(dw <= w - 2 * sc(CLOCK_PAD), "{name}: the date {dt} does not fit its cell");
                 assert!(w >= sc(CLOCK_MIN), "{name}: the cell is narrower than the minimum");
             }
+            opt_vals()[Opt::NoDate as usize].store(1, Relaxed);
+            let w_time_only = clock_cell_w(sc(34), sc(70));
+            assert!(w_time_only >= sc(48) && w_time_only < sc(CLOCK_MIN));
             DeleteDC(dc);
         }
+        opt_vals()[Opt::NoDate as usize].store(prev, Relaxed);
     }
 
     /// The right group ends where its last icon ends: a wider slot was the hole between the volume icon and the clock
@@ -5676,11 +5701,15 @@ mod tests {
     #[test]
     fn system_group_is_as_wide_as_it_draws() {
         use super::*;
+        let prev = opt_vals()[Opt::NoBatPct as usize].swap(0, Relaxed);
         BAT.set((-1, false)); // a desktop: no battery in the group
         assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END);
         BAT.set((80, false));
         assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_BAT + SYS_END);
+        opt_vals()[Opt::NoBatPct as usize].store(1, Relaxed);
+        assert_eq!(sys_w(), SYS_LANG + SYS_WIFI + SYS_VOL + SYS_BAT_W + 6 + SYS_END);
         BAT.set((-1, false));
+        opt_vals()[Opt::NoBatPct as usize].store(prev, Relaxed);
     }
 
     #[test]

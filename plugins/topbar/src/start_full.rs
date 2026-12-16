@@ -1,17 +1,19 @@
 //! Instant fullscreen Start launcher (Launchpad style) on native Windows 11 GPU DWM Acrylic.
 //! Opt-in via `Opt::FullStart` ("Полноэкранное меню Пуск").
 //!
-//! Why it opens in < 15 ms instead of ~1 s:
-//!   1. The fullscreen window is created once and simply shown/hidden (`SW_SHOW` / `SW_HIDE`).
-//!   2. Background blur is hardware-composited by Windows DWM Acrylic (`0 ms` CPU blur).
-//!   3. Apps (`fly::snapshot_apps()`), 36 px icons, and Recent files are all warmed and cached
-//!      strictly on background threads — pressing `Win` performs zero disk or COM I/O on the UI thread.
+//! Visual design:
+//!   - Borderless 52 px app icons in an 8-column grid that smoothly zoom up to 60 px on hover (60 FPS).
+//!   - Rounded search capsule with `[Alt] [Space]` keycap hints, pastel-accent tab pills, elongated
+//!     active page dot, Recent files strip with `Показать все ›`, and a compact centered footer capsule.
+//!   - Opens in < 15 ms: window is reused (`SW_SHOW` / `SW_HIDE`), blur is hardware GPU DWM Acrylic,
+//!     and apps / 64 px icons / Recent files are warmed strictly on background threads.
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, OnceLock};
 
 const WM_FS_ICON: u32 = WM_APP + 31;
 const WM_FS_RECENT: u32 = WM_APP + 32;
+const ANIM_TIMER: usize = 9;
 
 #[derive(Clone)]
 pub(crate) struct FullApp {
@@ -25,7 +27,7 @@ pub(crate) struct FullApp {
 #[derive(Clone)]
 struct RecentItem {
     name: String,
-    parent: String,
+    sub: String,
     path: String,
     tag: &'static str,
     badge_col: u32,
@@ -46,6 +48,7 @@ enum Hit {
     Tab(Tab),
     App(usize),
     Page(usize),
+    ShowAllRecent,
     Recent(usize),
     Explorer,
     RunBox,
@@ -66,6 +69,7 @@ struct Layout {
     cell_h: i32,
     dots_y: i32,
     recent_label_y: i32,
+    show_all_recent: RECT,
     recent_rects: Vec<RECT>,
     footer: RECT,
     foot_btns: [(Hit, RECT); 7],
@@ -93,13 +97,14 @@ struct State {
     tab: Tab,
     page: usize,
     sel: usize,
+    kbd_nav: bool,
     hover: Hit,
+    zoom: HashMap<usize, f32>, // smooth per-slot hover/focus zoom in [0.0..=1.0]
     confirm_power: i32,
     apps: Vec<FullApp>,
     filtered: Vec<usize>,
     recent: Vec<RecentItem>,
     icons: HashMap<Vec<u16>, HICON>,
-    user: String,
     backdrop_key: u64,
 }
 
@@ -111,13 +116,14 @@ impl Default for State {
             tab: Tab::All,
             page: 0,
             sel: 0,
+            kbd_nav: false,
             hover: Hit::None,
+            zoom: HashMap::new(),
             confirm_power: -1,
             apps: Vec::new(),
             filtered: Vec::new(),
             recent: Vec::new(),
             icons: HashMap::new(),
-            user: std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string()),
             backdrop_key: 0,
         }
     }
@@ -169,7 +175,7 @@ fn enqueue_full_icon(path: Vec<u16>, px: i32) {
 
 fn classify_recent(path: &str, is_dir: bool) -> (&'static str, u32) {
     if is_dir {
-        return ("DIR", 0x0046_B5F5); // warm amber in COLORREF (BBGGRR)
+        return ("DIR", 0x0046_B5F5); // warm folder gold in COLORREF (BBGGRR)
     }
     let ext = std::path::Path::new(path)
         .extension()
@@ -245,9 +251,11 @@ fn load_recent_bg(limit: usize) -> Vec<RecentItem> {
             let Ok(meta) = std::fs::metadata(tp) else { continue };
             let is_dir = meta.is_dir();
             let name = tp.file_name().and_then(|n| n.to_str()).unwrap_or(&d.target).to_string();
-            let parent = tp.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let parent = tp.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+            let kind_lbl = if is_dir { t!("Папка", "Folder") } else { t!("Файл", "File") };
+            let sub = if parent.is_empty() { kind_lbl.to_string() } else { format!("{kind_lbl} · {parent}") };
             let (tag, badge_col) = classify_recent(&d.target, is_dir);
-            out.push(RecentItem { name, parent, path: d.target, tag, badge_col });
+            out.push(RecentItem { name, sub, path: d.target, tag, badge_col });
         }
         windows::Win32::System::Com::CoUninitialize();
     }
@@ -265,8 +273,12 @@ pub(crate) fn close() {
     ST.with_borrow_mut(|s| {
         s.confirm_power = -1;
         s.hover = Hit::None;
+        s.zoom.clear();
         if !s.hwnd.is_null() {
-            unsafe { ShowWindow(s.hwnd, SW_HIDE) };
+            unsafe {
+                KillTimer(s.hwnd, ANIM_TIMER);
+                ShowWindow(s.hwnd, SW_HIDE);
+            }
         }
     });
     let bar = BAR.load(Relaxed) as HWND;
@@ -283,7 +295,7 @@ pub(crate) fn toggle() {
     }
 }
 
-/// Computes the screen area available for the Launchpad (full primary monitor, keeping clear of the taskbar even with autohide).
+/// Computes the screen area available for the Launchpad (full primary monitor, keeping clear of the taskbar).
 unsafe fn full_rect() -> RECT {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -357,12 +369,12 @@ unsafe fn sync_backdrop(hw: HWND) {
     let _ = DwmExtendFrameIntoClientArea(hw, &margins);
     let d: i32 = i32::from(dark);
     let _ = DwmSetWindowAttribute(hw, 20, &d as *const i32 as _, 4);
-    let corner: i32 = 1; // DWMWCP_DONOTROUND (flush fullscreen veil)
+    let corner: i32 = 1; // DWMWCP_DONOTROUND
     let _ = DwmSetWindowAttribute(hw, 33, &corner as *const i32 as _, 4);
     let no_border: u32 = 0xFFFF_FFFE;
     let _ = DwmSetWindowAttribute(hw, 34, &no_border as *const u32 as _, 4);
-    // Crisp frosted DWM Acrylic veil (GPU-composited in 0 ms)
-    set_acrylic(hw, true, p.bg, if dark { 76 } else { 82 });
+    // Deep frosted Windows 11 DWM Acrylic veil (0 ms GPU blur)
+    set_acrylic(hw, true, p.bg, if dark { 78 } else { 84 });
 }
 
 fn match_score(app: &FullApp, q: &str) -> Option<u8> {
@@ -398,6 +410,7 @@ fn refilter(s: &mut State) {
     s.filtered = scored.into_iter().map(|x| x.2).collect();
     s.page = 0;
     s.sel = 0;
+    s.zoom.clear();
 }
 
 fn drain_full_icons() {
@@ -438,7 +451,9 @@ fn open_now() {
             s.tab = Tab::All;
             s.page = 0;
             s.sel = 0;
+            s.kbd_nav = false;
             s.hover = Hit::None;
+            s.zoom.clear();
             s.confirm_power = -1;
             s.apps = apps;
             s.recent = recent;
@@ -455,22 +470,21 @@ fn open_now() {
 }
 
 fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize) -> Layout {
-    let cw = sc(880).min(w - sc(64)).max(sc(420));
+    let cw = sc(920).min(w - sc(64)).max(sc(480));
     let cx = (w - cw) / 2;
 
-    // Top spacing scales gracefully with monitor height
-    let top_pad = sc(44).min((h / 14).max(sc(20)));
+    let top_pad = sc(56).min((h / 11).max(sc(22)));
 
-    // Search capsule
-    let sw = sc(580).min(cw);
-    let sh = sc(46);
+    // Wide rounded search capsule (matching reference)
+    let sw = sc(620).min(cw);
+    let sh = sc(48);
     let sx = (w - sw) / 2;
     let search = RECT { left: sx, top: top_pad, right: sx + sw, bottom: top_pad + sh };
     let clear = RECT { left: search.right - sc(40), top: search.top + sc(6), right: search.right - sc(6), bottom: search.bottom - sc(6) };
 
-    // Filter tabs row
-    let tab_y = search.bottom + sc(18);
-    let tab_h = sc(32);
+    // Filter tab pills under search
+    let tab_y = search.bottom + sc(20);
+    let tab_h = sc(34);
     let tab_w = [sc(142), sc(126), sc(110)];
     let gap = sc(10);
     let total_tw = tab_w.iter().sum::<i32>() + gap * 2;
@@ -481,44 +495,49 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         (Tab::Recent, RECT { left: tx, top: tab_y, right: tx + tab_w[2], bottom: tab_y + tab_h }),
     ];
 
-    // Footer at bottom
-    let foot_h = sc(50);
+    // Compact centered floating pill footer
+    let foot_h = sc(44);
     let foot_y = h - foot_h - sc(24);
-    let footer = RECT { left: cx, top: foot_y, right: cx + cw, bottom: foot_y + foot_h };
     let bw = sc(38);
-    let bh = sc(36);
-    let by = footer.top + (foot_h - bh) / 2;
+    let bh = sc(32);
     let bgap = sc(6);
+    let sep_gap = sc(14);
+    let pad_x = sc(12);
+    let foot_w = 2 * pad_x + 7 * bw + 5 * bgap + sep_gap;
+    let fx = (w - foot_w) / 2;
+    let footer = RECT { left: fx, top: foot_y, right: fx + foot_w, bottom: foot_y + foot_h };
+    let by = footer.top + (foot_h - bh) / 2;
     let right_kinds = [Hit::Explorer, Hit::RunBox, Hit::Settings, Hit::Power(0), Hit::Power(1), Hit::Power(2), Hit::Power(3)];
-    let mut rx = footer.right - sc(10) - (7 * bw + 6 * bgap + sc(10));
+    let mut rx = footer.left + pad_x;
     let mut foot_btns = [(Hit::None, RECT { left: 0, top: 0, right: 0, bottom: 0 }); 7];
     for (idx, &hk) in right_kinds.iter().enumerate() {
         if idx == 3 {
-            rx += sc(10); // small visual gap before power cluster
+            rx += sep_gap - bgap;
         }
         foot_btns[idx] = (hk, RECT { left: rx, top: by, right: rx + bw, bottom: by + bh });
         rx += bw + bgap;
     }
 
-    // Recent files area (either full view in Tab::Recent or compact 1-row strip at bottom of Tab::All)
+    // 8-column borderless app grid (52 px icons, zooming to 60 px on hover)
     let show_recent_strip = tab == Tab::All && !searching && recent_count > 0 && h >= sc(620);
-    let grid_y = tab_y + tab_h + sc(22);
-    let cell_h = sc(104);
-    let cols = ((cw / sc(122)) as usize).clamp(4, 7);
+    let grid_y = tab_y + tab_h + sc(28);
+    let cell_h = sc(106);
+    let cols = ((cw / sc(112)) as usize).clamp(4, 8);
     let cell_w = cw / cols as i32;
     let grid_x = cx + (cw - cell_w * cols as i32) / 2;
 
+    let mut show_all_recent = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let (rows, dots_y, recent_label_y, recent_rects) = if tab == Tab::Recent && !searching {
-        let r_cols = if cw >= sc(760) { 3 } else { 2 };
+        let r_cols = if cw >= sc(780) { 3 } else { 2 };
         let r_gap = sc(12);
         let card_w = (cw - r_gap * (r_cols - 1)) / r_cols;
-        let card_h = sc(56);
+        let card_h = sc(58);
         let mut rects = Vec::new();
         for i in 0..recent_count.min(12) {
             let col = i as i32 % r_cols;
             let row = i as i32 / r_cols;
             let y = grid_y + row * (card_h + r_gap);
-            if y + card_h > footer.top - sc(16) {
+            if y + card_h > footer.top - sc(24) {
                 break;
             }
             let x = cx + col * (card_w + r_gap);
@@ -526,21 +545,29 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         }
         (0, 0, 0, rects)
     } else {
-        let recent_block_h = if show_recent_strip { sc(86) } else { 0 };
-        let dots_h = sc(24);
-        let avail_grid = (footer.top - sc(14) - recent_block_h - dots_h - grid_y).max(cell_h);
-        let rows = ((avail_grid / cell_h) as usize).clamp(1, 5);
-        let dots_y = grid_y + rows as i32 * cell_h + sc(6);
-        let recent_label_y = dots_y + sc(24);
+        let recent_block_h = if show_recent_strip { sc(98) } else { 0 };
+        let dots_h = sc(28);
+        let avail_grid = (footer.top - sc(24) - recent_block_h - dots_h - grid_y).max(cell_h);
+        let rows = ((avail_grid / cell_h) as usize).clamp(1, 4);
+        let dots_y = grid_y + rows as i32 * cell_h + sc(8);
+        let recent_label_y = dots_y + sc(26);
         let mut rects = Vec::new();
         if show_recent_strip {
+            let r_w = sc(840).min(cw);
+            let r_x = (w - r_w) / 2;
+            show_all_recent = RECT {
+                left: r_x + r_w - sc(112),
+                top: recent_label_y - sc(2),
+                right: r_x + r_w,
+                bottom: recent_label_y + sc(20),
+            };
             let n = recent_count.min(4);
-            let r_gap = sc(10);
-            let card_w = (cw - r_gap * 3) / 4;
-            let card_h = sc(50);
-            let ry = recent_label_y + sc(22);
+            let r_gap = sc(12);
+            let card_w = (r_w - r_gap * 3) / 4;
+            let card_h = sc(54);
+            let ry = recent_label_y + sc(24);
             for i in 0..n {
-                let x = cx + i as i32 * (card_w + r_gap);
+                let x = r_x + i as i32 * (card_w + r_gap);
                 rects.push(RECT { left: x, top: ry, right: x + card_w, bottom: ry + card_h });
             }
         }
@@ -560,6 +587,7 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         cell_h,
         dots_y,
         recent_label_y,
+        show_all_recent,
         recent_rects,
         footer,
         foot_btns,
@@ -588,6 +616,9 @@ fn hit_test(l: &Layout, s: &State, x: i32, y: i32) -> Hit {
             return hk;
         }
     }
+    if l.show_all_recent.right > l.show_all_recent.left && inside(l.show_all_recent) {
+        return Hit::ShowAllRecent;
+    }
     for (i, &r) in l.recent_rects.iter().enumerate() {
         if inside(r) {
             return Hit::Recent(i);
@@ -602,9 +633,9 @@ fn hit_test(l: &Layout, s: &State, x: i32, y: i32) -> Hit {
             let col = (slot % l.cols) as i32;
             let row = (slot / l.cols) as i32;
             let r = RECT {
-                left: l.grid_x + col * l.cell_w + sc(4),
+                left: l.grid_x + col * l.cell_w + sc(6),
                 top: l.grid_y + row * l.cell_h + sc(4),
-                right: l.grid_x + (col + 1) * l.cell_w - sc(4),
+                right: l.grid_x + (col + 1) * l.cell_w - sc(6),
                 bottom: l.grid_y + (row + 1) * l.cell_h - sc(4),
             };
             if inside(r) {
@@ -613,18 +644,62 @@ fn hit_test(l: &Layout, s: &State, x: i32, y: i32) -> Hit {
         }
         let pages = pages_count(s.filtered.len(), per_page);
         if pages > 1 {
-            let dot_sp = sc(18);
-            let total_dw = (pages as i32) * dot_sp;
-            let dx0 = (l.w - total_dw) / 2;
-            if y >= l.dots_y - sc(4) && y <= l.dots_y + sc(16) && x >= dx0 && x < dx0 + total_dw {
-                let p = ((x - dx0) / dot_sp) as usize;
-                if p < pages {
-                    return Hit::Page(p);
+            let pill_w = sc(20);
+            let dot_w = sc(6);
+            let sp = sc(8);
+            let total_dw = (pages as i32 - 1) * (dot_w + sp) + pill_w;
+            let mut dx = (l.w - total_dw) / 2;
+            if y >= l.dots_y - sc(6) && y <= l.dots_y + sc(16) {
+                for pg in 0..pages {
+                    let w_pg = if pg == s.page { pill_w } else { dot_w };
+                    if x >= dx - sc(3) && x < dx + w_pg + sc(3) {
+                        return Hit::Page(pg);
+                    }
+                    dx += w_pg + sp;
                 }
             }
         }
     }
     Hit::None
+}
+
+unsafe fn step_zoom(hw: HWND) {
+    let still_moving = ST.with_borrow_mut(|s| {
+        let hot_idx = match s.hover {
+            Hit::App(i) => Some(i),
+            _ => None,
+        };
+        let sel_idx = s.kbd_nav.then_some(s.sel);
+        if let Some(i) = hot_idx {
+            s.zoom.entry(i).or_insert(0.0);
+        }
+        if let Some(i) = sel_idx {
+            s.zoom.entry(i).or_insert(0.0);
+        }
+        let mut moving = false;
+        let mut drop_keys = Vec::new();
+        for (&idx, val) in s.zoom.iter_mut() {
+            let target = if hot_idx == Some(idx) || sel_idx == Some(idx) { 1.0 } else { 0.0 };
+            let diff = target - *val;
+            if diff.abs() < 0.02 {
+                *val = target;
+                if target == 0.0 {
+                    drop_keys.push(idx);
+                }
+            } else {
+                *val += diff * 0.28;
+                moving = true;
+            }
+        }
+        for k in drop_keys {
+            s.zoom.remove(&k);
+        }
+        moving
+    });
+    InvalidateRect(hw, null(), 0);
+    if !still_moving {
+        KillTimer(hw, ANIM_TIMER);
+    }
 }
 
 unsafe fn paint(hw: HWND) {
@@ -644,41 +719,56 @@ unsafe fn paint(hw: HWND) {
 
     SetBkMode(dc, TRANSPARENT as i32);
     let ui = wide(ui_face());
+    let mono = wide(winrust_common::style::mono_ui_face());
     let gf = wide(winrust_common::style::icon_face());
     let mk = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, f.as_ptr());
     let f_search = mk(&ui, 15, 400);
     let f_ui = mk(&ui, 12, 400);
     let f_bold = mk(&ui, 12, 600);
     let f_sm = mk(&ui, 11, 400);
-    let f_glyph = mk(&gf, 16, 400);
+    let f_key = mk(&mono, 10, 500);
+    let f_glyph = mk(&gf, 15, 400);
     let of = SelectObject(dc, f_ui);
 
     ST.with_borrow(|s| {
         let searching = !s.query.trim().is_empty();
         let l = compute_layout(w, h, s.tab, searching, s.recent.len());
 
-        // 1. Search capsule (fill/stroke take arc diameter: sc(46) = full pill)
-        let search_bg = mix(p.bg, p.text, 0.08);
-        fill(dc, l.search, search_bg, sc(46));
-        stroke(dc, l.search, mix(p.accent, p.line, 0.45), sc(46));
+        // 1. Search capsule with subtle rim, accent search icon, and [Alt] [Space] keycap badges
+        let search_bg = mix(p.bg, p.text, 0.06);
+        let search_rad = l.search.bottom - l.search.top;
+        fill(dc, l.search, search_bg, search_rad);
+        stroke(dc, l.search, mix(p.bg, p.text, if searching { 0.26 } else { 0.14 }), search_rad);
         SelectObject(dc, f_glyph);
         text(
             dc,
             "\u{E721}",
             RECT { left: l.search.left + sc(16), top: l.search.top, right: l.search.left + sc(42), bottom: l.search.bottom },
-            p.dim,
+            mix(p.accent, p.text, 0.25),
             DT_CENTER,
         );
         SelectObject(dc, f_search);
-        let q_rect = RECT { left: l.search.left + sc(46), top: l.search.top, right: l.search.right - sc(44), bottom: l.search.bottom };
+        let q_right = if s.query.is_empty() { l.search.right - sc(98) } else { l.search.right - sc(44) };
+        let q_rect = RECT { left: l.search.left + sc(46), top: l.search.top, right: q_right, bottom: l.search.bottom };
         if s.query.is_empty() {
             text(
                 dc,
-                t!("Поиск приложений…", "Search apps…", ja: "アプリを検索…", pt: "Pesquisar apps…", zh: "搜索应用…", es: "Buscar aplicaciones…", de: "Apps durchsuchen…", fr: "Rechercher des applications…", tr: "Uygulama ara…", tw: "搜尋應用程式…", ko: "앱 검색…"),
+                t!("Поиск приложений, файлов, параметров", "Search apps, files, settings", ja: "アプリ、ファイル、設定を検索", pt: "Pesquisar apps, arquivos, configurações", zh: "搜索应用、文件、设置", es: "Buscar apps, archivos, configuración", de: "Apps, Dateien, Einstellungen suchen", fr: "Rechercher des apps, fichiers, paramètres", tr: "Uygulama, dosya, ayar ara", tw: "搜尋應用程式、檔案、設定", ko: "앱, 파일, 설정 검색"),
                 q_rect,
                 p.dim,
                 DT_LEFT,
             );
+            // Keycap hints [Alt] [Space] on the right side of the search bar
+            let ky0 = (l.search.top + l.search.bottom) / 2 - sc(10);
+            let ky1 = ky0 + sc(20);
+            let k_space = RECT { left: l.search.right - sc(56), top: ky0, right: l.search.right - sc(14), bottom: ky1 };
+            let k_alt = RECT { left: k_space.left - sc(32), top: ky0, right: k_space.left - sc(5), bottom: ky1 };
+            SelectObject(dc, f_key);
+            for (kr, kl) in [(k_alt, "Alt"), (k_space, "Space")] {
+                fill(dc, kr, mix(p.bg, p.text, 0.08), sc(8));
+                stroke(dc, kr, mix(p.bg, p.text, 0.16), sc(8));
+                text(dc, kl, kr, p.dim, DT_CENTER);
+            }
         } else {
             let shown = format!("{}|", s.query);
             text(dc, &shown, q_rect, p.text, DT_LEFT);
@@ -687,7 +777,7 @@ unsafe fn paint(hw: HWND) {
             text(dc, "\u{E711}", l.clear, clear_col, DT_CENTER);
         }
 
-        // 2. Filter tabs
+        // 2. Filter tab pills
         let tab_names = [
             (Tab::All, t!("Все приложения", "All apps", ja: "すべてのアプリ", pt: "Todos os apps", zh: "所有应用", es: "Todas las apps", de: "Alle Apps", fr: "Toutes les apps", tr: "Tüm uygulamalar", tw: "所有應用程式", ko: "모든 앱")),
             (Tab::Pinned, t!("Закреплённые", "Pinned", ja: "ピン留め", pt: "Fixados", zh: "已固定", es: "Fijadas", de: "Angeheftet", fr: "Épinglées", tr: "Sabitlenenler", tw: "已釘選", ko: "고정됨")),
@@ -697,22 +787,21 @@ unsafe fn paint(hw: HWND) {
         for (i, (tab_k, tr)) in l.tabs.iter().enumerate() {
             let active = !searching && s.tab == *tab_k;
             let hot = s.hover == Hit::Tab(*tab_k);
-            let bg_c = if active {
-                mix(p.bg, p.accent, 0.26)
-            } else if hot {
-                mix(p.bg, p.text, 0.12)
-            } else {
-                mix(p.bg, p.text, 0.05)
-            };
-            fill(dc, *tr, bg_c, sc(32));
+            let pill_rad = tr.bottom - tr.top;
             if active {
-                stroke(dc, *tr, mix(p.bg, p.accent, 0.55), sc(32));
+                fill(dc, *tr, mix(p.bg, p.accent, 0.28), pill_rad);
+                stroke(dc, *tr, mix(p.bg, p.accent, 0.58), pill_rad);
+                text(dc, tab_names[i].1, *tr, p.text, DT_CENTER);
+            } else {
+                fill(dc, *tr, mix(p.bg, p.text, if hot { 0.11 } else { 0.05 }), pill_rad);
+                stroke(dc, *tr, mix(p.bg, p.text, if hot { 0.20 } else { 0.11 }), pill_rad);
+                text(dc, tab_names[i].1, *tr, if hot { p.text } else { p.dim }, DT_CENTER);
             }
-            text(dc, tab_names[i].1, *tr, if active || hot { p.text } else { p.dim }, DT_CENTER);
         }
 
-        // 3. Main apps grid (or Recent full grid)
-        let icon_sz = sc(36);
+        // 3. Borderless 52 px app grid with smooth hover/focus zoom (52 -> 60 px, NO background boxes!)
+        let base_icon = sc(52);
+        let req_icon = sc(64);
         if s.tab != Tab::Recent || searching {
             let per_page = l.cols * l.rows;
             let start = s.page * per_page;
@@ -732,25 +821,28 @@ unsafe fn paint(hw: HWND) {
                     let app = &s.apps[s.filtered[idx]];
                     let col = (slot % l.cols) as i32;
                     let row = (slot / l.cols) as i32;
-                    let card = RECT {
-                        left: l.grid_x + col * l.cell_w + sc(5),
-                        top: l.grid_y + row * l.cell_h + sc(4),
-                        right: l.grid_x + (col + 1) * l.cell_w - sc(5),
-                        bottom: l.grid_y + (row + 1) * l.cell_h - sc(4),
+                    let cell = RECT {
+                        left: l.grid_x + col * l.cell_w,
+                        top: l.grid_y + row * l.cell_h,
+                        right: l.grid_x + (col + 1) * l.cell_w,
+                        bottom: l.grid_y + (row + 1) * l.cell_h,
                     };
-                    let selected = idx == s.sel;
-                    let hot = s.hover == Hit::App(idx);
-                    if selected || hot {
-                        let fill_c = if selected { mix(p.bg, p.accent, 0.22) } else { mix(p.bg, p.text, 0.11) };
-                        fill(dc, card, fill_c, sc(20));
-                        if selected {
-                            stroke(dc, card, mix(p.bg, p.accent, 0.50), sc(20));
-                        }
+                    let z = s.zoom.get(&idx).copied().unwrap_or(0.0);
+                    let grow = (z * sc(8) as f32).round() as i32;
+                    let icon_sz = base_icon + grow;
+                    let lift = (z * sc(2) as f32).round() as i32;
+                    let cx_i = (cell.left + cell.right) / 2;
+                    let cy_i = cell.top + sc(10) + base_icon / 2 - lift;
+                    let ix = cx_i - icon_sz / 2;
+                    let iy = cy_i - icon_sz / 2;
+
+                    // Subtle keyboard-focus halo around the icon only when navigating with arrow keys
+                    if s.kbd_nav && idx == s.sel {
+                        let ring = RECT { left: ix - sc(5), top: iy - sc(5), right: ix + icon_sz + sc(5), bottom: iy + icon_sz + sc(5) };
+                        fill(dc, ring, mix(p.bg, p.accent, 0.18), sc(24));
+                        stroke(dc, ring, mix(p.bg, p.accent, 0.55), sc(24));
                     }
 
-                    // 36x36 crisp app icon
-                    let ix = (card.left + card.right - icon_sz) / 2;
-                    let iy = card.top + sc(12);
                     if let Some(&ic) = s.icons.get(&app.path) {
                         if !ic.is_null() {
                             DrawIconEx(dc, ix, iy, ic, icon_sz, icon_sz, 0, null_mut(), DI_NORMAL);
@@ -759,105 +851,119 @@ unsafe fn paint(hw: HWND) {
                         }
                     } else {
                         draw_app_placeholder(dc, ix, iy, icon_sz, &app.name, p.bg, p.accent, p.text, f_bold);
-                        enqueue_full_icon(app.path.clone(), icon_sz);
+                        enqueue_full_icon(app.path.clone(), req_icon);
                     }
 
-                    // Small pin indicator dot when pinned
+                    // Tiny pin pip at top-right of icon when pinned
                     if fly::start_pinned(&app.path_str) {
                         fill(
                             dc,
-                            RECT { left: card.right - sc(13), top: card.top + sc(8), right: card.right - sc(8), bottom: card.top + sc(13) },
+                            RECT { left: ix + icon_sz - sc(4), top: iy - sc(2), right: ix + icon_sz + sc(2), bottom: iy + sc(4) },
                             p.accent,
-                            sc(3),
+                            sc(6),
                         );
                     }
 
-                    // App title (up to 2 lines, centered)
+                    // Crisp single-line app name centered under the floating icon
                     SelectObject(dc, f_ui);
-                    SetTextColor(dc, p.text);
-                    let mut tr = RECT {
-                        left: card.left + sc(6),
-                        top: iy + icon_sz + sc(7),
-                        right: card.right - sc(6),
-                        bottom: card.bottom - sc(4),
+                    let lbl_col = if z > 0.25 { p.text } else { mix(p.dim, p.text, 0.65) };
+                    let tr = RECT {
+                        left: cell.left + sc(6),
+                        top: cell.top + sc(10) + base_icon + sc(10),
+                        right: cell.right - sc(6),
+                        bottom: cell.bottom - sc(4),
                     };
-                    let tw = wide(&app.name);
-                    DrawTextW(dc, tw.as_ptr(), -1, &mut tr, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    text(dc, &app.name, tr, lbl_col, DT_CENTER);
                 }
 
-                // Page dots
+                // Elongated accent active page pill + subtle circular dots (matching reference)
                 let pages = pages_count(s.filtered.len(), per_page);
                 if pages > 1 {
-                    let dot_sp = sc(18);
-                    let dx0 = (w - (pages as i32) * dot_sp) / 2;
+                    let pill_w = sc(20);
+                    let dot_w = sc(6);
+                    let dot_h = sc(6);
+                    let sp = sc(8);
+                    let total_dw = (pages as i32 - 1) * (dot_w + sp) + pill_w;
+                    let mut dx = (w - total_dw) / 2;
+                    let dy = l.dots_y + sc(4);
                     for pg in 0..pages {
                         let active = pg == s.page;
-                        let r_d = if active { sc(4) } else { sc(3) };
-                        let dcx = dx0 + pg as i32 * dot_sp + dot_sp / 2;
-                        let dcy = l.dots_y + sc(6);
-                        let col = if active { p.accent } else if s.hover == Hit::Page(pg) { p.text } else { mix(p.bg, p.text, 0.35) };
-                        fill(dc, RECT { left: dcx - r_d, top: dcy - r_d, right: dcx + r_d, bottom: dcy + r_d }, col, r_d);
+                        let w_pg = if active { pill_w } else { dot_w };
+                        let col = if active {
+                            p.accent
+                        } else if s.hover == Hit::Page(pg) {
+                            mix(p.bg, p.text, 0.65)
+                        } else {
+                            mix(p.bg, p.text, 0.24)
+                        };
+                        fill(dc, RECT { left: dx, top: dy, right: dx + w_pg, bottom: dy + dot_h }, col, dot_h);
+                        dx += w_pg + sp;
                     }
                 }
             }
         }
 
-        // 4. Recent files cards (compact strip on Tab::All or full grid on Tab::Recent)
+        // 4. Recent files cards (header "Недавние" + "Показать все ›", 4 sleek glass cards)
         if !l.recent_rects.is_empty() {
             if l.recent_label_y > 0 {
-                SelectObject(dc, f_sm);
+                SelectObject(dc, f_bold);
                 text(
                     dc,
-                    t!("Недавние файлы", "Recent files", ja: "最近のファイル", pt: "Arquivos recentes", zh: "最近的文件", es: "Archivos recientes", de: "Zuletzt verwendet", fr: "Fichiers récents", tr: "Son dosyalar", tw: "最近的檔案", ko: "최근 파일"),
-                    RECT { left: l.footer.left + sc(4), top: l.recent_label_y, right: l.footer.right, bottom: l.recent_label_y + sc(18) },
-                    p.dim,
+                    t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近", es: "Recientes", de: "Zuletzt", fr: "Récents", tr: "Son kullanılanlar", tw: "最近", ko: "최근 항목"),
+                    RECT { left: l.recent_rects[0].left + sc(2), top: l.recent_label_y, right: l.show_all_recent.left, bottom: l.recent_label_y + sc(18) },
+                    mix(p.dim, p.text, 0.65),
                     DT_LEFT,
+                );
+                SelectObject(dc, f_sm);
+                let sa_col = if s.hover == Hit::ShowAllRecent { p.text } else { p.dim };
+                text(
+                    dc,
+                    t!("Показать все ›", "Show all ›", ja: "すべて表示 ›", pt: "Mostrar tudo ›", zh: "显示全部 ›", es: "Mostrar todo ›", de: "Alle anzeigen ›", fr: "Tout afficher ›", tr: "Tümünü göster ›", tw: "顯示全部 ›", ko: "모두 보기 ›"),
+                    l.show_all_recent,
+                    sa_col,
+                    DT_RIGHT,
                 );
             }
             for (i, &rc) in l.recent_rects.iter().enumerate() {
                 let Some(item) = s.recent.get(i) else { break };
                 let hot = s.hover == Hit::Recent(i);
-                fill(dc, rc, mix(p.bg, p.text, if hot { 0.14 } else { 0.06 }), sc(18));
-                if hot {
-                    stroke(dc, rc, mix(p.line, p.text, 0.25), sc(18));
-                }
-                let badge = RECT { left: rc.left + sc(8), top: rc.top + sc(10), right: rc.left + sc(44), bottom: rc.bottom - sc(10) };
-                fill(dc, badge, mix(p.bg, item.badge_col, 0.28), sc(6));
-                SelectObject(dc, f_sm);
+                fill(dc, rc, mix(p.bg, p.text, if hot { 0.11 } else { 0.05 }), sc(22));
+                stroke(dc, rc, mix(p.bg, p.text, if hot { 0.22 } else { 0.11 }), sc(22));
+
+                let badge = RECT { left: rc.left + sc(10), top: rc.top + sc(11), right: rc.left + sc(42), bottom: rc.bottom - sc(11) };
+                fill(dc, badge, mix(p.bg, item.badge_col, 0.22), sc(14));
+                SelectObject(dc, f_key);
                 text(dc, item.tag, badge, item.badge_col, DT_CENTER);
 
-                let tx = badge.right + sc(9);
+                let tx = badge.right + sc(10);
                 let mid = (rc.top + rc.bottom) / 2;
                 SelectObject(dc, f_bold);
-                text(dc, &item.name, RECT { left: tx, top: rc.top + sc(6), right: rc.right - sc(8), bottom: mid + sc(2) }, p.text, DT_LEFT);
+                text(dc, &item.name, RECT { left: tx, top: rc.top + sc(8), right: rc.right - sc(10), bottom: mid + sc(1) }, p.text, DT_LEFT);
                 SelectObject(dc, f_sm);
-                text(dc, &item.parent, RECT { left: tx, top: mid - sc(1), right: rc.right - sc(8), bottom: rc.bottom - sc(5) }, p.dim, DT_LEFT);
+                text(dc, &item.sub, RECT { left: tx, top: mid, right: rc.right - sc(10), bottom: rc.bottom - sc(7) }, p.dim, DT_LEFT);
             }
         } else if s.tab == Tab::Recent && !searching {
             SelectObject(dc, f_search);
             text(
                 dc,
                 t!("Недавних файлов пока нет", "No recent files yet", ja: "最近のファイルはありません", pt: "Nenhum arquivo recente", zh: "暂无最近文件", es: "Sin archivos recientes", de: "Noch keine aktuellen Dateien", fr: "Aucun fichier récent", tr: "Henüz son dosya yok", tw: "尚無最近檔案", ko: "최근 파일 없음"),
-                RECT { left: l.footer.left, top: l.grid_y + sc(40), right: l.footer.right, bottom: l.grid_y + sc(80) },
+                RECT { left: l.search.left, top: l.grid_y + sc(40), right: l.search.right, bottom: l.grid_y + sc(80) },
                 p.dim,
                 DT_CENTER,
             );
         }
 
-        // 5. Footer bar (user badge on left, utility + power buttons on right)
-        fill(dc, l.footer, mix(p.bg, p.text, 0.06), sc(24));
-        stroke(dc, l.footer, mix(p.line, p.bg, 0.35), sc(24));
-        let av = RECT { left: l.footer.left + sc(10), top: l.footer.top + sc(10), right: l.footer.left + sc(40), bottom: l.footer.bottom - sc(10) };
-        fill(dc, av, mix(p.bg, p.accent, 0.35), sc(15));
-        let initial = s.user.chars().next().unwrap_or('U').to_uppercase().to_string();
-        SelectObject(dc, f_bold);
-        text(dc, &initial, av, p.text, DT_CENTER);
-        text(
+        // 5. Compact centered floating pill footer (utility buttons | 1 px divider | power buttons)
+        let foot_rad = l.footer.bottom - l.footer.top;
+        fill(dc, l.footer, mix(p.bg, p.text, 0.05), foot_rad);
+        stroke(dc, l.footer, mix(p.bg, p.text, 0.12), foot_rad);
+
+        let sep_x = (l.foot_btns[2].1.right + l.foot_btns[3].1.left) / 2;
+        fill(
             dc,
-            &s.user,
-            RECT { left: av.right + sc(10), top: l.footer.top, right: l.footer.left + sc(260), bottom: l.footer.bottom },
-            p.text,
-            DT_LEFT,
+            RECT { left: sep_x, top: l.footer.top + sc(11), right: sep_x + 1, bottom: l.footer.bottom - sc(11) },
+            mix(p.bg, p.text, 0.14),
+            0,
         );
 
         let glyphs = ["\u{E8B7}", "\u{E756}", "\u{E713}", "\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"];
@@ -866,8 +972,11 @@ unsafe fn paint(hw: HWND) {
             let armed = matches!(hk, Hit::Power(k) if k >= 2 && s.confirm_power == k as i32);
             let hot = s.hover == hk;
             if armed || hot {
-                let c = if armed { BAD } else { mix(p.bg, p.text, 0.14) };
-                fill(dc, br, c, sc(8));
+                let c = if armed { mix(p.bg, BAD, 0.35) } else { mix(p.bg, p.text, 0.12) };
+                fill(dc, br, c, sc(16));
+                if armed {
+                    stroke(dc, br, BAD, sc(16));
+                }
             }
             let fg = if armed { 0x00FF_FFFF } else if hot { p.text } else { p.dim };
             text(dc, glyphs[idx], br, fg, DT_CENTER);
@@ -875,7 +984,7 @@ unsafe fn paint(hw: HWND) {
     });
 
     SelectObject(dc, of);
-    for f in [f_search, f_ui, f_bold, f_sm, f_glyph] {
+    for f in [f_search, f_ui, f_bold, f_sm, f_key, f_glyph] {
         DeleteObject(f);
     }
 
@@ -895,7 +1004,9 @@ unsafe fn paint(hw: HWND) {
 
 unsafe fn draw_app_placeholder(dc: HDC, x: i32, y: i32, sz: i32, name: &str, bg: u32, accent: u32, fg: u32, f: HFONT) {
     let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
-    fill(dc, r, mix(bg, accent, 0.25), sc(9));
+    let rad = (sz / 2).max(sc(20));
+    fill(dc, r, mix(bg, accent, 0.28), rad);
+    stroke(dc, r, mix(bg, accent, 0.50), rad);
     SelectObject(dc, f);
     let ch = name.chars().next().unwrap_or('?').to_uppercase().to_string();
     text(dc, &ch, r, fg, DT_CENTER);
@@ -920,8 +1031,18 @@ unsafe fn activate_hit(hw: HWND, hit: Hit) {
             });
             InvalidateRect(hw, null(), 0);
         }
+        Hit::ShowAllRecent => {
+            ST.with_borrow_mut(|s| {
+                s.tab = Tab::Recent;
+                s.confirm_power = -1;
+            });
+            InvalidateRect(hw, null(), 0);
+        }
         Hit::Page(pg) => {
-            ST.with_borrow_mut(|s| s.page = pg);
+            ST.with_borrow_mut(|s| {
+                s.page = pg;
+                s.zoom.clear();
+            });
             InvalidateRect(hw, null(), 0);
         }
         Hit::App(idx) => {
@@ -994,6 +1115,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             paint(hw);
             0
         }
+        WM_TIMER if wp == ANIM_TIMER => {
+            step_zoom(hw);
+            0
+        }
         WM_FS_ICON => {
             drain_full_icons();
             if is_open() {
@@ -1022,16 +1147,24 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let mut cr: RECT = zeroed();
             GetClientRect(hw, &mut cr);
-            let changed = ST.with_borrow_mut(|s| {
+            let (changed, animate) = ST.with_borrow_mut(|s| {
                 let l = compute_layout(cr.right, cr.bottom, s.tab, !s.query.trim().is_empty(), s.recent.len());
                 let h = hit_test(&l, s, x, y);
                 if h != s.hover {
+                    let was_app = matches!(s.hover, Hit::App(_));
+                    let is_app = matches!(h, Hit::App(_));
                     s.hover = h;
-                    true
+                    if is_app {
+                        s.kbd_nav = false;
+                    }
+                    (true, was_app || is_app)
                 } else {
-                    false
+                    (false, false)
                 }
             });
+            if animate {
+                SetTimer(hw, ANIM_TIMER, 16, None);
+            }
             if changed {
                 InvalidateRect(hw, null(), 0);
             }
@@ -1083,6 +1216,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if next != s.page {
                     s.page = next;
                     s.sel = (s.page * per_page).min(s.filtered.len().saturating_sub(1));
+                    s.zoom.clear();
                     true
                 } else {
                     false
@@ -1133,6 +1267,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         if total == 0 {
                             return;
                         }
+                        s.kbd_nav = true;
                         s.sel = match vk {
                             VK_LEFT => s.sel.saturating_sub(1),
                             VK_RIGHT => (s.sel + 1).min(total - 1),
@@ -1144,6 +1279,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         };
                         s.page = s.sel / per_page;
                     });
+                    SetTimer(hw, ANIM_TIMER, 16, None);
                     InvalidateRect(hw, null(), 0);
                 }
                 VK_BACK => {
@@ -1188,7 +1324,7 @@ mod tests {
     #[test]
     fn layout_centers_grid_and_fits_on_1080p() {
         let l = compute_layout(1920, 1080, Tab::All, false, 4);
-        assert!(l.cols >= 6 && l.rows >= 3, "cols={} rows={}", l.cols, l.rows);
+        assert!(l.cols == 8 && l.rows >= 3, "cols={} rows={}", l.cols, l.rows);
         assert!(l.search.bottom < l.grid_y);
         assert!(l.dots_y < l.footer.top);
         assert_eq!(l.recent_rects.len(), 4);

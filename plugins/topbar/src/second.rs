@@ -432,7 +432,10 @@ unsafe fn paint(hwnd: HWND) {
         fill(dc, cb, mix(pal().bg, pal().hover, 0.55), sc(4));
     }
     let (tm, dt) = clock_texts();
-    if compact {
+    if opt(Opt::NoDate) != 0 {
+        SelectObject(dc, f_bold);
+        text(dc, &tm, cb, pal().text, DT_CENTER);
+    } else if compact {
         let tw = text_size(dc, f_bold, &tm).0;
         let dw = text_size(dc, f_small, &dt).0;
         let gap = sc(6);
