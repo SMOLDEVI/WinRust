@@ -73,9 +73,8 @@ pub(crate) fn start() {
 fn repaint_bar_async() {
     let bar = BAR.load(Relaxed) as HWND;
     if !bar.is_null() {
-        unsafe { InvalidateRect(bar, null(), 0) };
+        unsafe { PostMessageW(bar, crate::GLAZE_REDRAW, 0, 0) };
     }
-    unsafe { second::invalidate() };
 }
 
 // ---------------------------------------------------------------------------

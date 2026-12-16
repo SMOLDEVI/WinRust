@@ -499,10 +499,7 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                 // several windows: the next one each click (the list menu belongs to the primary bar)
                 WM_LBUTTONDOWN if wins.len() > 1 => {
                     let w = wins[at.map_or(0, |a| (a + 1) % wins.len())];
-                    if IsIconic(w) != 0 {
-                        ShowWindow(w, SW_RESTORE);
-                    }
-                    SetForegroundWindow(w);
+                    bring(w);
                 }
                 // idle here but maybe open elsewhere: launch, and never touch that monitor's windows
                 WM_LBUTTONDOWN | WM_MBUTTONDOWN if wins.is_empty() && crate::opt(crate::Opt::OwnMonitor) != 0 => {

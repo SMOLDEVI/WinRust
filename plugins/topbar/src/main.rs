@@ -187,6 +187,9 @@ const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const LANG_TIMER: usize = 10; // 9 is the charging animation
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
+pub(crate) const GLAZE_REDRAW: u32 = WM_APP + 22;
+const STATUS_REFRESH: u32 = WM_APP + 23;
+pub(crate) const WIFI_READY: u32 = WM_APP + 24;
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
@@ -2045,8 +2048,8 @@ unsafe fn win_meta(w: HWND) -> (String, HICON) {
 /// maximize / close buttons) goes off screen, as explorer's taskbar would have done. Restoring it is unaffected.
 unsafe fn hide_stub(w: HWND) {
     let mut r: RECT = zeroed();
-    if IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
-        SetWindowPos(w, null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if IsHungAppWindow(w) == 0 && IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
+        SetWindowPos(w, null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 }
 
@@ -2631,7 +2634,7 @@ unsafe fn bar_step(hwnd: HWND) {
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        refresh_status(); // the hidden bar polled lazily: fresh state the moment it comes back
+        PostMessageW(hwnd, STATUS_REFRESH, 0, 0); // defer COM/AppBar/WLAN work out of the 15 ms animation step
         refresh_lang();
     }
     let (px, py) = bar_pos();
@@ -2958,6 +2961,9 @@ unsafe fn note_minimize(w: HWND) {
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
+    if w.is_null() || IsWindow(w) == 0 || IsHungAppWindow(w) != 0 {
+        return;
+    }
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
     let mut wp: WINDOWPLACEMENT = zeroed();
@@ -2974,6 +2980,7 @@ pub(crate) unsafe fn bring(w: HWND) {
             clamp_rect(&mut wp.rcNormalPosition, workspace(mi.rcWork, mi.rcMonitor));
         }
         wp.showCmd = 3; // SW_SHOWMAXIMIZED
+        wp.flags |= 4; // WPF_ASYNCWINDOWPLACEMENT: never stall the bar thread if the target app is busy
         if SetWindowPlacement(w, &wp) == 0 {
             SwitchToThisWindow(w, 1);
         }
@@ -3180,7 +3187,7 @@ unsafe fn hide_windows_toast_window(w: HWND) -> bool {
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
         // Only hide compact bottom-right toast popups (Action Center / Quick Settings are taller than ~520 px)
         if explicit_title || (ww > 0 && ww <= sc(540) && wh > 0 && wh <= sc(480) && r.right >= sw - sc(120) && r.bottom >= sh - sc(560)) {
-            ShowWindow(w, SW_HIDE);
+            ShowWindowAsync(w, SW_HIDE);
             return true;
         }
     }
@@ -4392,6 +4399,9 @@ unsafe fn drag_watch(on: bool) {
 
 /// Moves a window to the next monitor, left to right and round again (#314); a maximized one stays maximized.
 unsafe fn next_monitor(w: HWND) {
+    if IsHungAppWindow(w) != 0 {
+        return;
+    }
     let mons = monitors();
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
@@ -4815,14 +4825,14 @@ unsafe fn win_num(n: usize) {
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
         note_minimize(w);
-        ShowWindow(w, SW_MINIMIZE);
+        ShowWindowAsync(w, SW_MINIMIZE);
     } else {
         bring(w);
     }
 }
 
 unsafe fn tile_windows() {
-    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
+    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0 && IsHungAppWindow(w) == 0).collect());
     if wins.is_empty() {
         return;
     }
@@ -4970,7 +4980,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        ShowWindowAsync(fg, SW_MINIMIZE);
                     } else {
                         bring(w);
                     }
@@ -5124,6 +5134,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         LANG_READY => lang_ready(hwnd),
+        GLAZE_REDRAW => {
+            InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
+        }
+        STATUS_REFRESH => {
+            refresh_status();
+            repaint_if_changed(hwnd, false);
+        }
+        WIFI_READY => {
+            status::sync_wifi_cache();
+            repaint_if_changed(hwnd, false);
+        }
         WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);

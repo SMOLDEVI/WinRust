@@ -67,57 +67,81 @@ pub(crate) unsafe fn toggle_mute() {
     }
 }
 
-thread_local! {
-    static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle, opened once (opening it talks to wlansvc every time)
+static WIFI_Q: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static INET_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static WIFI_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+
+pub(crate) fn sync_wifi_cache() {
+    WIFI.set(WIFI_Q.load(Relaxed));
+    INET.set(INET_OK.load(Relaxed));
+}
+
+fn wifi_worker() -> &'static std::sync::mpsc::SyncSender<()> {
+    WIFI_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        thread::spawn(move || unsafe {
+            let mut h: HANDLE = null_mut();
+            while rx.recv().is_ok() {
+                let mut q = -1;
+                if h.is_null() {
+                    let mut ver = 0u32;
+                    if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
+                        h = null_mut();
+                    }
+                }
+                if !h.is_null() {
+                    let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
+                    if WlanEnumInterfaces(h, null(), &mut list) != 0 {
+                        WlanCloseHandle(h, null()); // stale handle (service restarted): reopen next time
+                        h = null_mut();
+                    } else {
+                        let l = &*list;
+                        for i in 0..l.dwNumberOfItems as usize {
+                            let ifc = &*l.InterfaceInfo.as_ptr().add(i);
+                            let (mut size, mut data) = (0u32, null_mut());
+                            if ifc.isState != wlan_interface_state_connected {
+                                continue;
+                            }
+                            if WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
+                                q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
+                                WlanFreeMemory(data);
+                            } else {
+                                // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
+                                q = q.max(100);
+                            }
+                        }
+                        WlanFreeMemory(list as *const _);
+                    }
+                }
+                // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
+                use windows_sys::Win32::{Foundation::FARPROC, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
+                type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
+                // looked up at run time: before Windows 10 2004 a static import stops the whole bar from loading (#318)
+                static HINT: std::sync::OnceLock<FARPROC> = std::sync::OnceLock::new();
+                let get = *HINT.get_or_init(|| GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast()));
+                let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
+                // a failed call (old Windows) counts as online: never show "no internet" on a guess
+                let online = get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
+                    let lvl = hint.ConnectivityLevel;
+                    lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
+                };
+                let prev_q = WIFI_Q.swap(q, Relaxed);
+                let prev_ok = INET_OK.swap(online, Relaxed);
+                if prev_q != q || prev_ok != online {
+                    let bar = BAR.load(Relaxed) as HWND;
+                    if !bar.is_null() {
+                        PostMessageW(bar, crate::WIFI_READY, 0, 0);
+                    }
+                }
+            }
+        });
+        tx
+    })
 }
 
 pub(crate) unsafe fn read_wifi() {
-    let mut h: HANDLE = WLAN.get() as HANDLE;
-    let mut q = -1;
-    if h.is_null() {
-        let mut ver = 0u32;
-        if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-            h = null_mut();
-        }
-        WLAN.set(h as usize);
-    }
-    if !h.is_null() {
-        let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-        if WlanEnumInterfaces(h, null(), &mut list) != 0 {
-            WlanCloseHandle(h, null()); // stale handle (service restarted): reopen next time
-            WLAN.set(0);
-        } else {
-            let l = &*list;
-            for i in 0..l.dwNumberOfItems as usize {
-                let ifc = &*l.InterfaceInfo.as_ptr().add(i);
-                let (mut size, mut data) = (0u32, null_mut());
-                if ifc.isState != wlan_interface_state_connected {
-                    continue;
-                }
-                if WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
-                    q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
-                    WlanFreeMemory(data);
-                } else {
-                    // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
-                    q = q.max(100);
-                }
-            }
-            WlanFreeMemory(list as *const _);
-        }
-    }
-    WIFI.set(q);
-    // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
-    use windows_sys::Win32::{Foundation::FARPROC, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
-    type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
-    // looked up at run time: before Windows 10 2004 a static import stops the whole bar from loading (#318)
-    static HINT: std::sync::OnceLock<FARPROC> = std::sync::OnceLock::new();
-    let get = *HINT.get_or_init(|| GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast()));
-    let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
-    // a failed call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
-        let lvl = hint.ConnectivityLevel;
-        lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
+    sync_wifi_cache();
+    let _ = wifi_worker().try_send(());
 }
 
 /// What the network icon shows.
