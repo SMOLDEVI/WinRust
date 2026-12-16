@@ -787,23 +787,23 @@ fn open_now() {
 }
 
 fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize) -> Layout {
-    let cw = sc(920).min(w - sc(64)).max(sc(480));
+    let cw = sc(1320).min(w - sc(64)).max(sc(560));
     let cx = (w - cw) / 2;
 
-    let top_pad = sc(56).min((h / 11).max(sc(22)));
+    let top_pad = sc(52).min((h / 14).max(sc(20)));
 
-    // Wide rounded search capsule (matching reference)
-    let sw = sc(620).min(cw);
-    let sh = sc(48);
+    // Wide rounded search capsule (~1.4x larger)
+    let sw = sc(860).min(cw);
+    let sh = sc(64);
     let sx = (w - sw) / 2;
     let search = RECT { left: sx, top: top_pad, right: sx + sw, bottom: top_pad + sh };
-    let clear = RECT { left: search.right - sc(40), top: search.top + sc(6), right: search.right - sc(6), bottom: search.bottom - sc(6) };
+    let clear = RECT { left: search.right - sc(54), top: search.top + sc(8), right: search.right - sc(8), bottom: search.bottom - sc(8) };
 
     // Filter tab pills under search
-    let tab_y = search.bottom + sc(20);
-    let tab_h = sc(34);
-    let tab_w = [sc(142), sc(126), sc(110)];
-    let gap = sc(10);
+    let tab_y = search.bottom + sc(24);
+    let tab_h = sc(46);
+    let tab_w = [sc(204), sc(180), sc(156)];
+    let gap = sc(14);
     let total_tw = tab_w.iter().sum::<i32>() + gap * 2;
     let mut tx = (w - total_tw) / 2;
     let tabs = [
@@ -812,14 +812,14 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         (Tab::Recent, RECT { left: tx, top: tab_y, right: tx + tab_w[2], bottom: tab_y + tab_h }),
     ];
 
-    // Compact centered floating pill footer
-    let foot_h = sc(44);
-    let foot_y = h - foot_h - sc(24);
-    let bw = sc(38);
-    let bh = sc(32);
-    let bgap = sc(6);
-    let sep_gap = sc(14);
-    let pad_x = sc(12);
+    // Compact centered floating pill footer (~1.4x larger)
+    let foot_h = sc(60);
+    let foot_y = h - foot_h - sc(26);
+    let bw = sc(52);
+    let bh = sc(44);
+    let bgap = sc(8);
+    let sep_gap = sc(20);
+    let pad_x = sc(16);
     let foot_w = 2 * pad_x + 7 * bw + 5 * bgap + sep_gap;
     let fx = (w - foot_w) / 2;
     let footer = RECT { left: fx, top: foot_y, right: fx + foot_w, bottom: foot_y + foot_h };
@@ -835,20 +835,20 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         rx += bw + bgap;
     }
 
-    // 8-column borderless app grid (52 px icons, zooming smoothly to 62 px on hover)
-    let show_recent_strip = tab == Tab::All && !searching && recent_count > 0 && h >= sc(620);
-    let grid_y = tab_y + tab_h + sc(28);
-    let cell_h = sc(106);
-    let cols = ((cw / sc(112)) as usize).clamp(4, 8);
+    // 8-column borderless app grid (78 px icons, zooming smoothly to 92 px on hover)
+    let show_recent_strip = tab == Tab::All && !searching && recent_count > 0 && h >= sc(680);
+    let grid_y = tab_y + tab_h + sc(32);
+    let cell_h = sc(154);
+    let cols = ((cw / sc(160)) as usize).clamp(4, 8);
     let cell_w = cw / cols as i32;
     let grid_x = cx + (cw - cell_w * cols as i32) / 2;
 
     let mut show_all_recent = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let (rows, dots_y, recent_label_y, recent_rects) = if tab == Tab::Recent && !searching {
-        let r_cols = if cw >= sc(780) { 3 } else { 2 };
-        let r_gap = sc(12);
+        let r_cols = if cw >= sc(980) { 3 } else { 2 };
+        let r_gap = sc(16);
         let card_w = (cw - r_gap * (r_cols - 1)) / r_cols;
-        let card_h = sc(58);
+        let card_h = sc(80);
         let mut rects = Vec::new();
         for i in 0..recent_count.min(12) {
             let col = i as i32 % r_cols;
@@ -862,27 +862,27 @@ fn compute_layout(w: i32, h: i32, tab: Tab, searching: bool, recent_count: usize
         }
         (0, 0, 0, rects)
     } else {
-        let recent_block_h = if show_recent_strip { sc(98) } else { 0 };
-        let dots_h = sc(28);
+        let recent_block_h = if show_recent_strip { sc(126) } else { 0 };
+        let dots_h = sc(34);
         let avail_grid = (footer.top - sc(24) - recent_block_h - dots_h - grid_y).max(cell_h);
-        let rows = ((avail_grid / cell_h) as usize).clamp(1, 4);
-        let dots_y = grid_y + rows as i32 * cell_h + sc(8);
-        let recent_label_y = dots_y + sc(26);
+        let rows = ((avail_grid / cell_h) as usize).clamp(1, 3);
+        let dots_y = grid_y + rows as i32 * cell_h + sc(10);
+        let recent_label_y = dots_y + sc(34);
         let mut rects = Vec::new();
         if show_recent_strip {
-            let r_w = sc(840).min(cw);
+            let r_w = sc(1220).min(cw);
             let r_x = (w - r_w) / 2;
             show_all_recent = RECT {
-                left: r_x + r_w - sc(112),
+                left: r_x + r_w - sc(160),
                 top: recent_label_y - sc(2),
                 right: r_x + r_w,
-                bottom: recent_label_y + sc(20),
+                bottom: recent_label_y + sc(26),
             };
             let n = recent_count.min(4);
-            let r_gap = sc(12);
+            let r_gap = sc(16);
             let card_w = (r_w - r_gap * 3) / 4;
-            let card_h = sc(54);
-            let ry = recent_label_y + sc(24);
+            let card_h = sc(76);
+            let ry = recent_label_y + sc(32);
             for i in 0..n {
                 let x = r_x + i as i32 * (card_w + r_gap);
                 rects.push(RECT { left: x, top: ry, right: x + card_w, bottom: ry + card_h });
@@ -931,7 +931,7 @@ fn app_cell_dirty_rect(l: &Layout, page: usize, idx: usize) -> Option<RECT> {
     let slot = idx - start;
     let col = (slot % l.cols) as i32;
     let row = (slot / l.cols) as i32;
-    let pad = sc(12);
+    let pad = sc(18);
     Some(RECT {
         left: l.grid_x + col * l.cell_w - pad,
         top: l.grid_y + row * l.cell_h - pad,
@@ -948,7 +948,7 @@ fn hit_rect(l: &Layout, page: usize, hit: Hit) -> Option<RECT> {
         Hit::Search | Hit::ClearSearch => Some(expand(l.search)),
         Hit::Tab(t) => l.tabs.iter().find(|(k, _)| *k == t).map(|(_, r)| expand(*r)),
         Hit::App(i) => app_cell_dirty_rect(l, page, i),
-        Hit::Page(_) => Some(RECT { left: l.grid_x, top: l.dots_y - sc(6), right: l.grid_x + l.cols as i32 * l.cell_w, bottom: l.dots_y + sc(18) }),
+        Hit::Page(_) => Some(RECT { left: l.grid_x, top: l.dots_y - sc(8), right: l.grid_x + l.cols as i32 * l.cell_w, bottom: l.dots_y + sc(24) }),
         Hit::ShowAllRecent => Some(expand(l.show_all_recent)),
         Hit::Recent(i) => l.recent_rects.get(i).map(|&r| expand(r)),
         Hit::Explorer | Hit::RunBox | Hit::Settings | Hit::Power(_) => Some(expand(l.footer)),
@@ -1001,15 +1001,15 @@ fn hit_test(l: &Layout, s: &State, x: i32, y: i32) -> Hit {
         }
         let pages = pages_count(s.filtered.len(), per_page);
         if pages > 1 {
-            let pill_w = sc(20);
-            let dot_w = sc(6);
-            let sp = sc(8);
+            let pill_w = sc(30);
+            let dot_w = sc(9);
+            let sp = sc(12);
             let total_dw = (pages as i32 - 1) * (dot_w + sp) + pill_w;
             let mut dx = (l.w - total_dw) / 2;
-            if y >= l.dots_y - sc(6) && y <= l.dots_y + sc(16) {
+            if y >= l.dots_y - sc(8) && y <= l.dots_y + sc(22) {
                 for pg in 0..pages {
                     let w_pg = if pg == s.page { pill_w } else { dot_w };
-                    if x >= dx - sc(3) && x < dx + w_pg + sc(3) {
+                    if x >= dx - sc(4) && x < dx + w_pg + sc(4) {
                         return Hit::Page(pg);
                     }
                     dx += w_pg + sp;
@@ -1131,12 +1131,12 @@ unsafe fn paint(hw: HWND) {
     let mono = wide(winrust_common::style::mono_ui_face());
     let gf = wide(winrust_common::style::icon_face());
     let mk = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5 /* CLEARTYPE_QUALITY */, 0, f.as_ptr());
-    let f_search = mk(&ui, 15, 400);
-    let f_ui = mk(&ui, 12, 400);
-    let f_bold = mk(&ui, 12, 600);
-    let f_sm = mk(&ui, 11, 400);
-    let f_key = mk(&mono, 10, 500);
-    let f_glyph = mk(&gf, 15, 400);
+    let f_search = mk(&ui, 20, 400);
+    let f_ui = mk(&ui, 16, 400);
+    let f_bold = mk(&ui, 16, 600);
+    let f_sm = mk(&ui, 14, 400);
+    let f_key = mk(&mono, 13, 500);
+    let f_glyph = mk(&gf, 21, 400);
     let of = SelectObject(dc, f_ui);
 
     ST.with_borrow(|s| {
@@ -1153,13 +1153,13 @@ unsafe fn paint(hw: HWND) {
             text(
                 dc,
                 "\u{E721}",
-                RECT { left: l.search.left + sc(16), top: l.search.top, right: l.search.left + sc(42), bottom: l.search.bottom },
+                RECT { left: l.search.left + sc(22), top: l.search.top, right: l.search.left + sc(56), bottom: l.search.bottom },
                 mix(p.accent, p.text, 0.25),
                 DT_CENTER,
             );
             SelectObject(dc, f_search);
-            let q_right = if s.query.is_empty() { l.search.right - sc(98) } else { l.search.right - sc(44) };
-            let q_rect = RECT { left: l.search.left + sc(46), top: l.search.top, right: q_right, bottom: l.search.bottom };
+            let q_right = if s.query.is_empty() { l.search.right - sc(142) } else { l.search.right - sc(58) };
+            let q_rect = RECT { left: l.search.left + sc(62), top: l.search.top, right: q_right, bottom: l.search.bottom };
             if s.query.is_empty() {
                 text(
                     dc,
@@ -1168,14 +1168,14 @@ unsafe fn paint(hw: HWND) {
                     p.dim,
                     DT_LEFT,
                 );
-                let ky0 = (l.search.top + l.search.bottom) / 2 - sc(10);
-                let ky1 = ky0 + sc(20);
-                let k_space = RECT { left: l.search.right - sc(56), top: ky0, right: l.search.right - sc(14), bottom: ky1 };
-                let k_alt = RECT { left: k_space.left - sc(32), top: ky0, right: k_space.left - sc(5), bottom: ky1 };
+                let ky0 = (l.search.top + l.search.bottom) / 2 - sc(14);
+                let ky1 = ky0 + sc(28);
+                let k_space = RECT { left: l.search.right - sc(82), top: ky0, right: l.search.right - sc(18), bottom: ky1 };
+                let k_alt = RECT { left: k_space.left - sc(46), top: ky0, right: k_space.left - sc(7), bottom: ky1 };
                 SelectObject(dc, f_key);
                 for (kr, kl) in [(k_alt, "Alt"), (k_space, "Space")] {
-                    fill(dc, kr, mix(p.bg, p.text, 0.08), sc(8));
-                    stroke(dc, kr, mix(p.bg, p.text, 0.16), sc(8));
+                    fill(dc, kr, mix(p.bg, p.text, 0.08), sc(10));
+                    stroke(dc, kr, mix(p.bg, p.text, 0.16), sc(10));
                     text(dc, kl, kr, p.dim, DT_CENTER);
                 }
             } else {
@@ -1212,15 +1212,15 @@ unsafe fn paint(hw: HWND) {
             }
         }
 
-        // 3. Borderless 52 px app grid with high-quality GDI+ bicubic zoom (52 -> 62 px, zero background boxes)
-        let base_icon = sc(52) as f32;
-        let req_icon = sc(128).clamp(96, 256);
+        // 3. Borderless 78 px app grid with high-quality GDI+ bicubic zoom (78 -> 92 px, zero background boxes)
+        let base_icon = sc(78) as f32;
+        let req_icon = sc(128).clamp(128, 256);
         if s.tab != Tab::Recent || searching {
             let per_page = l.cols * l.rows;
             let start = s.page * per_page;
             let end = (start + per_page).min(s.filtered.len());
             if s.filtered.is_empty() {
-                let empty_r = RECT { left: l.grid_x, top: l.grid_y + sc(40), right: l.grid_x + l.cols as i32 * l.cell_w, bottom: l.grid_y + sc(80) };
+                let empty_r = RECT { left: l.grid_x, top: l.grid_y + sc(48), right: l.grid_x + l.cols as i32 * l.cell_w, bottom: l.grid_y + sc(96) };
                 if rects_intersect(empty_r, pr) {
                     SelectObject(dc, f_search);
                     text(
@@ -1251,10 +1251,10 @@ unsafe fn paint(hw: HWND) {
                         bottom: l.grid_y + (row + 1) * l.cell_h,
                     };
                     let dirty_bounds = RECT {
-                        left: cell.left - sc(12),
-                        top: cell.top - sc(12),
-                        right: cell.right + sc(12),
-                        bottom: cell.bottom + sc(12),
+                        left: cell.left - sc(18),
+                        top: cell.top - sc(18),
+                        right: cell.right + sc(18),
+                        bottom: cell.bottom + sc(18),
                     };
                     if !rects_intersect(dirty_bounds, pr) {
                         continue;
@@ -1262,19 +1262,19 @@ unsafe fn paint(hw: HWND) {
 
                     let app = &s.apps[s.filtered[idx]];
                     let z = s.zoom.get(&idx).copied().unwrap_or(0.0);
-                    let icon_sz = base_icon + z * sc(10) as f32;
-                    let lift = z * sc(3) as f32;
+                    let icon_sz = base_icon + z * sc(14) as f32;
+                    let lift = z * sc(4) as f32;
                     let cx_i = (cell.left + cell.right) as f32 * 0.5;
-                    let cy_i = cell.top as f32 + sc(10) as f32 + base_icon * 0.5 - lift;
+                    let cy_i = cell.top as f32 + sc(14) as f32 + base_icon * 0.5 - lift;
                     let ix_f = cx_i - icon_sz * 0.5;
                     let iy_f = cy_i - icon_sz * 0.5;
                     let (ix, iy, isz) = (ix_f.round() as i32, iy_f.round() as i32, icon_sz.round() as i32);
 
                     // Subtle keyboard-focus halo around the icon only when navigating with arrow keys
                     if s.kbd_nav && idx == s.sel {
-                        let ring = RECT { left: ix - sc(5), top: iy - sc(5), right: ix + isz + sc(5), bottom: iy + isz + sc(5) };
-                        fill(dc, ring, mix(p.bg, p.accent, 0.18), sc(24));
-                        stroke(dc, ring, mix(p.bg, p.accent, 0.55), sc(24));
+                        let ring = RECT { left: ix - sc(7), top: iy - sc(7), right: ix + isz + sc(7), bottom: iy + isz + sc(7) };
+                        fill(dc, ring, mix(p.bg, p.accent, 0.18), sc(32));
+                        stroke(dc, ring, mix(p.bg, p.accent, 0.55), sc(32));
                     }
 
                     match s.icons.get(&app.path) {
@@ -1290,9 +1290,9 @@ unsafe fn paint(hw: HWND) {
                     if fly::start_pinned(&app.path_str) {
                         fill(
                             dc,
-                            RECT { left: ix + isz - sc(4), top: iy - sc(2), right: ix + isz + sc(2), bottom: iy + sc(4) },
+                            RECT { left: ix + isz - sc(5), top: iy - sc(3), right: ix + isz + sc(3), bottom: iy + sc(5) },
                             p.accent,
-                            sc(6),
+                            sc(8),
                         );
                     }
 
@@ -1300,10 +1300,10 @@ unsafe fn paint(hw: HWND) {
                     SelectObject(dc, f_ui);
                     let lbl_col = if z > 0.25 { p.text } else { mix(p.dim, p.text, 0.65) };
                     let tr = RECT {
-                        left: cell.left + sc(6),
-                        top: cell.top + sc(10) + sc(52) + sc(10),
-                        right: cell.right - sc(6),
-                        bottom: cell.bottom - sc(4),
+                        left: cell.left + sc(8),
+                        top: cell.top + sc(14) + sc(78) + sc(14),
+                        right: cell.right - sc(8),
+                        bottom: cell.bottom - sc(6),
                     };
                     text(dc, &app.name, tr, lbl_col, DT_CENTER);
                 }
@@ -1314,15 +1314,15 @@ unsafe fn paint(hw: HWND) {
 
                 // Elongated accent active page pill + subtle circular dots
                 let pages = pages_count(s.filtered.len(), per_page);
-                let dots_r = RECT { left: 0, top: l.dots_y, right: w, bottom: l.dots_y + sc(16) };
+                let dots_r = RECT { left: 0, top: l.dots_y, right: w, bottom: l.dots_y + sc(22) };
                 if pages > 1 && rects_intersect(dots_r, pr) {
-                    let pill_w = sc(20);
-                    let dot_w = sc(6);
-                    let dot_h = sc(6);
-                    let sp = sc(8);
+                    let pill_w = sc(30);
+                    let dot_w = sc(9);
+                    let dot_h = sc(9);
+                    let sp = sc(12);
                     let total_dw = (pages as i32 - 1) * (dot_w + sp) + pill_w;
                     let mut dx = (w - total_dw) / 2;
-                    let dy = l.dots_y + sc(4);
+                    let dy = l.dots_y + sc(6);
                     for pg in 0..pages {
                         let active = pg == s.page;
                         let w_pg = if active { pill_w } else { dot_w };
@@ -1343,13 +1343,13 @@ unsafe fn paint(hw: HWND) {
         // 4. Recent files cards (header "Недавние" + "Показать все ›", 4 sleek glass cards)
         if !l.recent_rects.is_empty() {
             if l.recent_label_y > 0 {
-                let hdr_r = RECT { left: l.recent_rects[0].left, top: l.recent_label_y - sc(4), right: l.show_all_recent.right + sc(4), bottom: l.recent_label_y + sc(22) };
+                let hdr_r = RECT { left: l.recent_rects[0].left, top: l.recent_label_y - sc(4), right: l.show_all_recent.right + sc(4), bottom: l.recent_label_y + sc(28) };
                 if rects_intersect(hdr_r, pr) {
                     SelectObject(dc, f_bold);
                     text(
                         dc,
                         t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近", es: "Recientes", de: "Zuletzt", fr: "Récents", tr: "Son kullanılanlar", tw: "最近", ko: "최근 항목"),
-                        RECT { left: l.recent_rects[0].left + sc(2), top: l.recent_label_y, right: l.show_all_recent.left, bottom: l.recent_label_y + sc(18) },
+                        RECT { left: l.recent_rects[0].left + sc(2), top: l.recent_label_y, right: l.show_all_recent.left, bottom: l.recent_label_y + sc(24) },
                         mix(p.dim, p.text, 0.65),
                         DT_LEFT,
                     );
@@ -1370,23 +1370,23 @@ unsafe fn paint(hw: HWND) {
                 }
                 let Some(item) = s.recent.get(i) else { break };
                 let hot = s.hover == Hit::Recent(i);
-                fill(dc, rc, mix(p.bg, p.text, if hot { 0.11 } else { 0.05 }), sc(22));
-                stroke(dc, rc, mix(p.bg, p.text, if hot { 0.22 } else { 0.11 }), sc(22));
+                fill(dc, rc, mix(p.bg, p.text, if hot { 0.11 } else { 0.05 }), sc(28));
+                stroke(dc, rc, mix(p.bg, p.text, if hot { 0.22 } else { 0.11 }), sc(28));
 
-                let badge = RECT { left: rc.left + sc(10), top: rc.top + sc(11), right: rc.left + sc(42), bottom: rc.bottom - sc(11) };
-                fill(dc, badge, mix(p.bg, item.badge_col, 0.22), sc(14));
+                let badge = RECT { left: rc.left + sc(14), top: rc.top + sc(14), right: rc.left + sc(60), bottom: rc.bottom - sc(14) };
+                fill(dc, badge, mix(p.bg, item.badge_col, 0.22), sc(18));
                 SelectObject(dc, f_key);
                 text(dc, item.tag, badge, item.badge_col, DT_CENTER);
 
-                let tx = badge.right + sc(10);
+                let tx = badge.right + sc(14);
                 let mid = (rc.top + rc.bottom) / 2;
                 SelectObject(dc, f_bold);
-                text(dc, &item.name, RECT { left: tx, top: rc.top + sc(8), right: rc.right - sc(10), bottom: mid + sc(1) }, p.text, DT_LEFT);
+                text(dc, &item.name, RECT { left: tx, top: rc.top + sc(11), right: rc.right - sc(14), bottom: mid + sc(1) }, p.text, DT_LEFT);
                 SelectObject(dc, f_sm);
-                text(dc, &item.sub, RECT { left: tx, top: mid, right: rc.right - sc(10), bottom: rc.bottom - sc(7) }, p.dim, DT_LEFT);
+                text(dc, &item.sub, RECT { left: tx, top: mid, right: rc.right - sc(14), bottom: rc.bottom - sc(10) }, p.dim, DT_LEFT);
             }
         } else if s.tab == Tab::Recent && !searching {
-            let empty_r = RECT { left: l.search.left, top: l.grid_y + sc(40), right: l.search.right, bottom: l.grid_y + sc(80) };
+            let empty_r = RECT { left: l.search.left, top: l.grid_y + sc(48), right: l.search.right, bottom: l.grid_y + sc(96) };
             if rects_intersect(empty_r, pr) {
                 SelectObject(dc, f_search);
                 text(
@@ -1408,7 +1408,7 @@ unsafe fn paint(hw: HWND) {
             let sep_x = (l.foot_btns[2].1.right + l.foot_btns[3].1.left) / 2;
             fill(
                 dc,
-                RECT { left: sep_x, top: l.footer.top + sc(11), right: sep_x + 1, bottom: l.footer.bottom - sc(11) },
+                RECT { left: sep_x, top: l.footer.top + sc(14), right: sep_x + 1, bottom: l.footer.bottom - sc(14) },
                 mix(p.bg, p.text, 0.14),
                 0,
             );
@@ -1420,9 +1420,9 @@ unsafe fn paint(hw: HWND) {
                 let hot = s.hover == hk;
                 if armed || hot {
                     let c = if armed { mix(p.bg, BAD, 0.35) } else { mix(p.bg, p.text, 0.12) };
-                    fill(dc, br, c, sc(16));
+                    fill(dc, br, c, sc(22));
                     if armed {
-                        stroke(dc, br, BAD, sc(16));
+                        stroke(dc, br, BAD, sc(22));
                     }
                 }
                 let fg = if armed { 0x00FF_FFFF } else if hot { p.text } else { p.dim };
